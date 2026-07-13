@@ -1,0 +1,238 @@
+import Foundation
+
+/// Кэш аудио — actor для безопасных параллельных загрузок и LRU eviction.
+actor StreamCacheService {
+    private let session: URLSession
+    private let cacheDirectory: URL
+    private var inflight: [String: Task<URL, Error>] = [:]
+    private let maxCacheBytes: Int64
+
+    init(session: URLSession = .shared, maxCacheBytes: Int64 = 2 * 1024 * 1024 * 1024) {
+        self.session = session
+        self.maxCacheBytes = maxCacheBytes
+
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        cacheDirectory = base.appending(path: "AudioCache", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    func cachedURL(for track: Track) -> URL? {
+        findCachedURL(for: track)
+    }
+
+    /// Destination paths for ResourceLoader tee (partial → final).
+    func teeURLs(for track: Track) -> (partial: URL, final: URL) {
+        let final = localURL(for: track)
+        let partial = final.appendingPathExtension("partial")
+        return (partial, final)
+    }
+
+    func noteCachedFile(at url: URL) {
+        touch(url)
+        try? evictIfNeeded(keeping: url)
+    }
+
+    func playbackURL(for track: Track, request: URLRequest) async throws -> URL {
+        PlayerDebugLog.log("StreamCache.playbackURL track=\(track.id.prefix(8))…", category: "Cache")
+        if let cached = findCachedURL(for: track) {
+            touch(cached)
+            PlayerDebugLog.log("cache HIT \(cached.lastPathComponent)", category: "Cache")
+            return cached
+        }
+
+        let task: Task<URL, Error>
+        if let existing = inflight[track.id] {
+            task = existing
+        } else {
+            task = Task {
+                try await self.downloadAndStore(track: track, request: request)
+            }
+            inflight[track.id] = task
+            // Снимаем inflight только когда download реально завершился —
+            // отмена ожидающего caller не должна ронять общий download.
+            Task {
+                _ = await task.result
+                self.inflight[track.id] = nil
+            }
+        }
+
+        return try await task.value
+    }
+
+    func isCached(trackID: String, format: String?) -> Bool {
+        findCachedURL(trackID: trackID, format: format) != nil
+    }
+
+    func cacheSizeInBytes() -> Int64 {
+        directorySize()
+    }
+
+    func clearCache() {
+        for task in inflight.values {
+            task.cancel()
+        }
+        inflight.removeAll()
+        try? FileManager.default.removeItem(at: cacheDirectory)
+        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Private
+
+    private func downloadAndStore(track: Track, request: URLRequest) async throws -> URL {
+        if let cached = findCachedURL(for: track) {
+            touch(cached)
+            return cached
+        }
+
+        PlayerDebugLog.log("cache MISS, downloading…", category: "Cache")
+        let destination = localURL(for: track)
+        try? FileManager.default.removeItem(at: destination)
+        try await download(request: request, to: destination)
+
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: destination)
+            throw CancellationError()
+        }
+
+        guard isValidCachedFile(at: destination) else {
+            PlayerDebugLog.error("invalid cached file", category: "Cache")
+            try? FileManager.default.removeItem(at: destination)
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        touch(destination)
+        try? evictIfNeeded(keeping: destination)
+        PlayerDebugLog.log("download done \(destination.lastPathComponent)", category: "Cache")
+        return destination
+    }
+
+    private func findCachedURL(for track: Track) -> URL? {
+        findCachedURL(trackID: track.id, format: track.format)
+    }
+
+    private func findCachedURL(trackID: String, format: String?) -> URL? {
+        let preferred = localURL(trackID: trackID, format: format)
+        if isValidCachedFile(at: preferred) {
+            return preferred
+        }
+
+        let safeID = trackID.replacingOccurrences(of: "/", with: "_")
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return nil
+        }
+
+        return files.first { url in
+            url.lastPathComponent.hasPrefix("\(safeID).") && isValidCachedFile(at: url)
+        }
+    }
+
+    private func localURL(for track: Track) -> URL {
+        localURL(trackID: track.id, format: track.format)
+    }
+
+    private func localURL(trackID: String, format: String?) -> URL {
+        let ext = sanitizedExtension(format)
+        let safeID = trackID.replacingOccurrences(of: "/", with: "_")
+        return cacheDirectory.appending(path: "\(safeID).\(ext)")
+    }
+
+    private func sanitizedExtension(_ format: String?) -> String {
+        guard let format, !format.isEmpty else { return "audio" }
+
+        let lower = format.lowercased()
+        if lower.contains("flac") { return "flac" }
+        if lower.contains("mp3") || lower.contains("mpeg") { return "mp3" }
+        if lower.contains("m4a") || lower.contains("mp4") { return "m4a" }
+        if lower.contains("wav") { return "wav" }
+        if lower.contains("aac") { return "aac" }
+        if lower.contains("ogg") { return "ogg" }
+
+        let component = lower.split(separator: "/").last.map(String.init) ?? lower
+        let cleaned = component
+            .replacingOccurrences(of: ".", with: "")
+            .filter { $0.isLetter || $0.isNumber }
+
+        return cleaned.isEmpty ? "audio" : String(cleaned.prefix(8))
+    }
+
+    private func isValidCachedFile(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0 else {
+            return false
+        }
+        return true
+    }
+
+    private func download(request: URLRequest, to destination: URL) async throws {
+        let (tempURL, response) = try await session.download(for: request)
+
+        guard !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw CancellationError()
+        }
+
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw URLError(.badServerResponse)
+        }
+
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try FileManager.default.removeItem(at: destination)
+        }
+
+        try FileManager.default.moveItem(at: tempURL, to: destination)
+    }
+
+    private func touch(_ url: URL) {
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()],
+            ofItemAtPath: url.path
+        )
+    }
+
+    private func directorySize() -> Int64 {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey]
+        ) else {
+            return 0
+        }
+
+        return files.reduce(0) { total, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return total + Int64(size)
+        }
+    }
+
+    private func evictIfNeeded(keeping keepURL: URL) throws {
+        var total = directorySize()
+        guard total > maxCacheBytes else { return }
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
+        )
+
+        let sorted = files.sorted { lhs, rhs in
+            let leftDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rightDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return leftDate < rightDate
+        }
+
+        for url in sorted {
+            if url == keepURL { continue }
+            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            try? FileManager.default.removeItem(at: url)
+            total -= size
+            PlayerDebugLog.log("evicted \(url.lastPathComponent)", category: "Cache")
+            if total <= maxCacheBytes {
+                break
+            }
+        }
+    }
+}
