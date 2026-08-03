@@ -202,6 +202,11 @@ Entitlement: `GoMusic-CarPlay.entitlements` (`carplay-audio`).
 - Модели (`Artist`, `Album`, `Track`, `Station`) — **Equatable/Hashable по `id`**.
 - Очередь плеера — `@ObservationIgnored`; строки списков подписаны только на now-playing chrome, не на `currentTime`.
 
+## Multi-server sharing (план)
+
+Шаринг библиотек между личными серверами друзей (несколько QR → несколько источников → объединённый каталог): см. [docs/MULTI_SERVER.md](docs/MULTI_SERVER.md).  
+Фаза 3 (дедуп / cross-server radio) пока вне scope.
+
 ## Git
 
 См. `.gitignore`: Xcode / `DerivedData` / `.derivedData`, userdata, секреты, шум IDE.
