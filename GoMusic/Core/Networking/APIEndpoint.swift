@@ -21,6 +21,7 @@ enum APIEndpoint {
     case search(query: String, limit: Int)
     case stations
     case radio(RadioQuery)
+    case llmHealth
     case rescan
 
     var path: String {
@@ -49,6 +50,8 @@ enum APIEndpoint {
             "/api/stations"
         case .radio:
             "/api/radio"
+        case .llmHealth:
+            "/api/llm/health"
         case .rescan:
             "/api/rescan"
         }
@@ -110,6 +113,9 @@ enum APIEndpoint {
             }
             if let seed = query.seed, !seed.isEmpty {
                 items.append(URLQueryItem(name: "seed", value: seed))
+            }
+            if let mood = query.mood?.trimmingCharacters(in: .whitespacesAndNewlines), !mood.isEmpty {
+                items.append(URLQueryItem(name: "mood", value: mood))
             }
             return items
 

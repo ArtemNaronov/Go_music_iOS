@@ -2,14 +2,20 @@ import Foundation
 
 /// Кэш аудио — actor для безопасных параллельных загрузок и LRU eviction.
 actor StreamCacheService {
+    private enum Keys {
+        static let pinnedIDs = "com.gomusic.cache.pinnedTrackIDs"
+    }
+
     private let session: URLSession
     private let cacheDirectory: URL
     private var inflight: [String: Task<URL, Error>] = [:]
     private let maxCacheBytes: Int64
+    private var pinnedIDs: Set<String>
 
     init(session: URLSession = .shared, maxCacheBytes: Int64 = 2 * 1024 * 1024 * 1024) {
         self.session = session
         self.maxCacheBytes = maxCacheBytes
+        self.pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.pinnedIDs) ?? [])
 
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         cacheDirectory = base.appending(path: "AudioCache", directoryHint: .isDirectory)
@@ -63,17 +69,54 @@ actor StreamCacheService {
         findCachedURL(trackID: trackID, format: format) != nil
     }
 
+    func pin(trackID: String) {
+        pinnedIDs.insert(trackID)
+        persistPinnedIDs()
+    }
+
+    func pin(trackIDs: Set<String>) {
+        pinnedIDs.formUnion(trackIDs)
+        persistPinnedIDs()
+    }
+
+    func unpin(trackID: String) {
+        pinnedIDs.remove(trackID)
+        persistPinnedIDs()
+    }
+
+    func removeCached(for track: Track) {
+        cancelInflight(for: track.id)
+        removeCachedFiles(trackID: track.id)
+    }
+
     func cacheSizeInBytes() -> Int64 {
         directorySize()
     }
 
-    func clearCache() {
+    /// Clears opportunistic cache. Pinned liked downloads are kept by default.
+    func clearCache(keepingPinned: Bool = true) {
         for task in inflight.values {
             task.cancel()
         }
         inflight.removeAll()
-        try? FileManager.default.removeItem(at: cacheDirectory)
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+        guard keepingPinned, !pinnedIDs.isEmpty else {
+            try? FileManager.default.removeItem(at: cacheDirectory)
+            try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            return
+        }
+
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+
+        for url in files {
+            if isPinnedFile(url) { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     // MARK: - Private
@@ -226,6 +269,7 @@ actor StreamCacheService {
 
         for url in sorted {
             if url == keepURL { continue }
+            if isPinnedFile(url) { continue }
             let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             try? FileManager.default.removeItem(at: url)
             total -= size
@@ -234,5 +278,36 @@ actor StreamCacheService {
                 break
             }
         }
+    }
+
+    private func cancelInflight(for trackID: String) {
+        inflight[trackID]?.cancel()
+        inflight[trackID] = nil
+    }
+
+    private func removeCachedFiles(trackID: String) {
+        let safeID = trackID.replacingOccurrences(of: "/", with: "_")
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+
+        for url in files where url.lastPathComponent.hasPrefix("\(safeID).") {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func isPinnedFile(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        return pinnedIDs.contains { id in
+            let safeID = id.replacingOccurrences(of: "/", with: "_")
+            return name.hasPrefix("\(safeID).")
+        }
+    }
+
+    private func persistPinnedIDs() {
+        UserDefaults.standard.set(Array(pinnedIDs), forKey: Keys.pinnedIDs)
     }
 }

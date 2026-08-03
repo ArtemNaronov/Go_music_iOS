@@ -69,7 +69,9 @@ final class ArtistsViewModel {
 
     func loadMoreIfNeeded(currentItem: Artist) async {
         guard hasMore, !isLoadingMore, !isLoading else { return }
-        guard artists.last?.id == currentItem.id else { return }
+        // Alphabetized UI order ≠ fetch order — trigger near the end of the loaded window.
+        guard let index = artists.firstIndex(where: { $0.id == currentItem.id }) else { return }
+        guard index >= max(artists.count - 8, 0) else { return }
 
         let generation = loadGeneration
         isLoadingMore = true
@@ -96,8 +98,38 @@ final class ArtistsViewModel {
         }
     }
 
+    /// Alphabetical sections for the currently loaded page window.
+    var letterSections: [ArtistLetterSection] {
+        let grouped = Dictionary(grouping: artists) { artist -> String in
+            let trimmed = artist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let first = trimmed.first else { return "#" }
+            let upper = String(first).uppercased()
+            return upper.first?.isLetter == true ? upper : "#"
+        }
+        return grouped.keys.sorted { lhs, rhs in
+            if lhs == "#" { return false }
+            if rhs == "#" { return true }
+            return lhs < rhs
+        }.map { letter in
+            ArtistLetterSection(
+                letter: letter,
+                artists: grouped[letter] ?? []
+            )
+        }
+    }
+
+    var hasActiveSearch: Bool {
+        normalizedSearch != nil
+    }
+
     private var normalizedSearch: String? {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
+}
+
+struct ArtistLetterSection: Identifiable, Hashable, Sendable {
+    var id: String { letter }
+    let letter: String
+    let artists: [Artist]
 }

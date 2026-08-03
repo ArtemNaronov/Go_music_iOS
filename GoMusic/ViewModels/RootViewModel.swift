@@ -26,4 +26,10 @@ final class RootViewModel {
         settingsRepository.clear()
         route = .connectionSetup
     }
+
+    /// Сбрасывает сессию только из основного приложения (не на экране Connect).
+    func handleUnauthorized() {
+        guard route == .main else { return }
+        onLogout()
+    }
 }

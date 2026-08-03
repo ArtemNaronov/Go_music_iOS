@@ -86,7 +86,7 @@ final class ArtistAlbumsViewModel {
         }
     }
 
-    func startArtistRadio(playerService: PlayerService) async {
+    func startArtistRadio(playerService: PlayerService, forceRestart: Bool = false) async {
         guard !isStartingArtistRadio else { return }
 
         isStartingArtistRadio = true
@@ -95,7 +95,8 @@ final class ArtistAlbumsViewModel {
 
         await playerService.startArtistRadio(
             artistID: artist.id,
-            title: "\(artist.name) Radio"
+            title: "\(artist.name) Radio",
+            forceRestart: forceRestart
         )
 
         if let error = playerService.state.playbackError {

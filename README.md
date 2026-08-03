@@ -21,17 +21,19 @@ open GoMusic.xcodeproj
 | Раздел | Что есть |
 |--------|----------|
 | **Подключение** | URL сервера + bearer-токен; настройка по QR; хранение в Keychain |
-| **Home** | Размер библиотеки, Go Radio |
-| **Stations** | Станции по тегам → radio станции |
-| **Search** | Артисты, альбомы, треки (с debounce); radio «похожие» |
+| **Collection** | Полки: Recently Played / Added, Liked Songs, Go Radio, Mood, Stations |
+| **Search** | Жанры и настроения сеткой; результаты album-first |
 | **Artists** | Пагинированный список → альбомы → карточка альбома |
-| **Альбом** | Обложка, жанры, описание, опрос обогащения метаданных |
-| **Плеер** | Очередь, shuffle/repeat, scrubber, Lock Screen / Control Center |
-| **Кэш** | Диск для стримов (LRU ~2 ГБ) + обложки (память LRU + диск ~200 МБ) |
+| **Альбом** | SIDE A / SIDE B, нумерация A1…B1…, обложка, метаданные |
+| **Liked Songs** | Локальный плейлист (UserDefaults) + явные offline-загрузки; unlike снимает лайк и файл |
+| **Плеер** | Винил: тонарм, scrub диском, жесты queue/lyrics/album, like, Floating Dock с mini-disc |
+| **Offline** | `NetworkReachability`; радио из скачанных лайков; пин кэша для downloads |
+| **Кэш** | Диск для стримов (LRU ~2 ГБ, pinned likes не вытесняются) + обложки (память LRU + диск ~200 МБ) |
 | **CarPlay** | Radio, Stations, Artists/Albums с Load More, Now Playing |
 | **Settings** | Подключение, rescan, очистка кэшей, debug-лог |
 
-Альбомы и треки открываются через **Search** или **Artists** — отдельных вкладок Albums/Tracks нет.
+Альбомы и треки открываются через **Search** или **Artists** — отдельных вкладок Albums/Tracks нет.  
+Liked Songs открываются с полки Collection (не отдельной вкладкой).
 
 ## Архитектура
 
@@ -47,12 +49,12 @@ Services / APIClient / Player
 
 | Слой | Ответственность |
 |------|-----------------|
-| **Views** | Только SwiftUI |
+| **Views** | Только SwiftUI; тема винила в `Design/` |
 | **ViewModels** | UI-состояние, `@Observable`, `@MainActor` |
 | **Repositories** | Доступ к данным (`MusicRepository`, `SettingsRepository`) |
-| **Services** | Keychain, настройки, `ImageLoader`, `StreamCacheService` |
-| **Networking** | `APIClient`, `APIEndpoint`, ошибки (не на MainActor) |
-| **Player** | `PlayerService`, AVPlayer, Now Playing, radio |
+| **Services** | Keychain, настройки, `ImageLoader`, `StreamCacheService`, `LocalHistoryStore`, `LikedLibraryService`, `VinylLikedStore`, `NetworkReachability` |
+| **Networking** | `APIClient`, `APIEndpoint`, `AppURLSessions` (раздельные URLSession для API / images / audio), ошибки (не на MainActor) |
+| **Player** | `PlayerService`, AVPlayer, Now Playing, radio, offline fallback |
 
 ### Внедрение зависимостей
 
@@ -64,17 +66,23 @@ Services / APIClient / Player
 
 ```
 GoMusic/
-├── App/              # Точка входа, DI, AppDelegate (сцены CarPlay)
+├── App/                 # Точка входа, DI, AppDelegate (сцены CarPlay), AppNotifications
 ├── Core/
-│   ├── Networking/   # APIClient, endpoints, ошибки
-│   ├── Models/       # Artist, Album, Track, Station, …
-│   ├── Services/     # Keychain, настройки, ImageLoader, кэш стримов
+│   ├── Networking/      # APIClient, endpoints, AppURLSessions, ошибки
+│   ├── Models/          # Artist, Album, Track, Station, …
+│   ├── Services/        # Keychain, ImageLoader, кэш, history, likes, reachability
 │   ├── Repositories/
 │   └── Debug/
+├── Design/              # VinylTheme, VinylSideLayout
 ├── ViewModels/
-├── Views/            # Home, Stations, Search, Artists, Albums (detail), …
+├── Views/
+│   ├── Main/            # MainTabView, FloatingDockView
+│   ├── Home/            # Collection shelves
+│   ├── Player/Vinyl/    # Turntable UI
+│   ├── Tracks/          # LikedSongsView
+│   ├── Search/, Artists/, Albums/, Stations/, Connection/, Root/
 ├── Components/
-├── Player/           # PlayerService, AV engine, Now Playing
+├── Player/              # PlayerService, AV engine, Now Playing
 ├── CarPlay/
 ├── Settings/
 ├── Extensions/
@@ -83,9 +91,11 @@ GoMusic/
 
 ## Вкладки
 
-`Home` · `Stations` · `Search` · `Artists` · `Settings`
+`Collection` · `Search` · `Artists` · `Settings`  
++ Floating Dock с вращающимся мини-винилом в центре → полноэкранный Vinyl Player.
 
-Плюс постоянный мини-плеер и sheet Now Playing.
+Stations / Mood Radio / Liked Songs живут внутри Collection, а не отдельными вкладками.  
+Повторный тап по активной вкладке сбрасывает её `NavigationStack` к корню.
 
 ## Плеер и медиа
 
@@ -93,8 +103,23 @@ GoMusic/
 - **Stream URL** с `?token=` — Range-запросы без проблем с заголовком Authorization.
 - **Обложки / JSON API** — `Authorization: Bearer …` (не query-токен).
 - **Фоновое аудио**, remote commands (play/pause/next/previous/seek), обложка на Lock Screen.
-- **Кэш стрима:** miss → стрим + фоновая загрузка → переход на файл; LRU eviction.
+- **Кэш стрима:** miss → стрим + фоновая загрузка → переход на файл; LRU eviction; pinned downloads (liked) не удаляются при `Clear All Cache` / eviction.
 - **ImageLoader:** dedup in-flight, LRU в памяти (~120), LRU на диске (~200 МБ); даунсэмпл через ImageIO.
+- **AppURLSessions:** отдельные сессии для API / images / audio, чтобы не делить `URLCache.shared` и не держать аудио в RAM-кэше URLSession.
+- **Vinyl Player:** scrub по диску, тонарм, боковые панели queue / lyrics / album, like; matched-geometry с mini-disc в dock.
+
+## Liked Songs и offline
+
+Лайки пока **только на устройстве** (`VinylLikedStore` → UserDefaults с полными `Track`), пока на бэкенде нет likes API.
+
+| Действие | Поведение |
+|----------|-----------|
+| Like | Добавляет трек в плейлист; **не** качает файл |
+| Download (Liked Songs) | Явная загрузка в stream cache + pin |
+| Unlike | Убирает из плейлиста, unpin и удаляет локальный файл |
+| Offline | Список показывает скачанное; Go Radio падает на shuffled downloads |
+
+`LikedLibraryService` — фасад поверх store + cache. Событие `AppNotification.likedTracksDidChange` обновляет полки Collection.
 
 ## Метаданные альбома
 
@@ -127,12 +152,29 @@ GoMusic/
 | `GET /api/tracks/{id}/cover` | JPEG — Bearer |
 | `GET /api/search` | `q`, `limit` |
 | `GET /api/stations` | `{ items: [...] }` |
-| `GET /api/radio` | `limit`, `exclude`, `artist_id`, `station`, `seed` |
+| `GET /api/radio` | `limit`, `exclude`, `artist_id`, `station`, `seed`, **`mood`** (LLM) |
+| `GET /api/llm/health` | доступность локальной LLM (Ollama) |
 | `POST /api/rescan` | `{ tracks_found, duration }` |
+
+Mood-радио: `GET /api/radio?mood=спокойный вечер&limit=20` — в ответе могут быть `"source":"llm"` и `"mood":"..."`.
 
 - `duration` — в **секундах**.
 - Ошибки: `{ "error": true, "message": "..." }` при HTTP 401/4xx/5xx.
 - JSON: `snake_case`. Даты: ISO-8601 с дробными секундами.
+
+## Home: история, likes и Mood Radio
+
+- **Recently Played** — локально в `UserDefaults` (`LocalHistoryStore`), пишется при старте трека в плеере.
+- **Liked Songs** — полка + See all → `LikedSongsView` (download / unlike / offline empty state).
+- **Recently Added** — `GET /api/tracks?sort=-modified_at`.
+- **Go Radio** — hero; offline → очередь из скачанных likes.
+- **Mood Radio** — поле + чипы (последние mood + пресеты). Секция видна только если `GET /api/llm/health` OK; ответ кэшируется ~5 мин (pull-to-refresh сбрасывает).
+- **Stations** — в блоке Listen рядом с Mood.
+- Модель (Ollama) настраивается на бэкенде — приложение только вызывает API.
+
+## Авторизация (401)
+
+При HTTP 401 из основного приложения сессия сбрасывается (`AppNotification.unauthorized`) и открывается экран Connect. На экране настройки соединения 401 не выкидывает наружу.
 
 ## CarPlay
 
@@ -141,13 +183,17 @@ Entitlement: `GoMusic-CarPlay.entitlements` (`carplay-audio`).
 Шаблоны: **Radio**, **Stations**, **Artists** (с пагинацией), **Albums** (с пагинацией), **Now Playing**.  
 Если CarPlay показывает «подключитесь на iPhone» — сначала настройте соединение в приложении на телефоне.
 
+`CarPlay.framework` — **system framework**: только Link, без Embed. Embed копирует неполный бандл и падает с «did not contain an Info.plist».
+
 ## Авторизация и хранение
 
 | Данные | Где хранятся |
 |--------|--------------|
 | Bearer-токен | Keychain (кэш в памяти в `SettingsRepository`) |
 | URL сервера | UserDefaults |
-| Аудиокэш | Caches/`AudioCache` |
+| Recently Played / mood history | UserDefaults (`LocalHistoryStore`) |
+| Liked tracks (метаданные) | UserDefaults (`VinylLikedStore`) |
+| Аудиокэш / pinned downloads | Caches/`AudioCache` |
 | Кэш обложек | Caches/`ImageCache` |
 
 ## Соглашения

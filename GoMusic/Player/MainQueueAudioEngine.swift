@@ -6,22 +6,31 @@ final class MainQueueAudioEngine: @unchecked Sendable {
     private final class State: @unchecked Sendable {
         var player: AVPlayer?
         var endObserver: NSObjectProtocol?
+        var failureObserver: NSObjectProtocol?
         var timeObserver: Any?
+        var timeControlObserver: NSKeyValueObservation?
+        var stallWorkItem: DispatchWorkItem?
         var activeGeneration = 0
         var playbackStartedAt: Date?
         var resourceLoader: AuthenticatedStreamResourceLoader?
         /// Держим asset, пока играет item — иначе ResourceLoader может быть освобождён.
         var currentAsset: AVURLAsset?
+        var isNetworkItem = false
+        var onFailure: (@Sendable () -> Void)?
+        var onStall: (@Sendable () -> Void)?
     }
 
     private let state = State()
     private let minimumPlaybackBeforeEnd: TimeInterval = 3
+    private let stallTimeout: TimeInterval = 8
 
     func play(
         url: URL,
         resourceLoader: AuthenticatedStreamResourceLoader? = nil,
         generation: Int,
-        onEnd: @escaping @Sendable () -> Void
+        onEnd: @escaping @Sendable () -> Void,
+        onFailure: (@Sendable () -> Void)? = nil,
+        onStall: (@Sendable () -> Void)? = nil
     ) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
@@ -30,7 +39,9 @@ final class MainQueueAudioEngine: @unchecked Sendable {
                     resourceLoader: resourceLoader,
                     generation: generation,
                     seekTo: nil,
-                    onEnd: onEnd
+                    onEnd: onEnd,
+                    onFailure: onFailure,
+                    onStall: onStall
                 )
                 self.ensurePlayer().play()
                 PlayerDebugLog.log("AVPlayer.play url=\(url.lastPathComponent) gen=\(generation)", category: "Player")
@@ -43,7 +54,9 @@ final class MainQueueAudioEngine: @unchecked Sendable {
         _ url: URL,
         at seconds: TimeInterval,
         generation: Int,
-        onEnd: @escaping @Sendable () -> Void
+        onEnd: @escaping @Sendable () -> Void,
+        onFailure: (@Sendable () -> Void)? = nil,
+        onStall: (@Sendable () -> Void)? = nil
     ) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async {
@@ -52,7 +65,9 @@ final class MainQueueAudioEngine: @unchecked Sendable {
                     resourceLoader: nil,
                     generation: generation,
                     seekTo: seconds,
-                    onEnd: onEnd
+                    onEnd: onEnd,
+                    onFailure: onFailure,
+                    onStall: onStall
                 ) { player in
                     player.play()
                     PlayerDebugLog.log(
@@ -124,12 +139,16 @@ final class MainQueueAudioEngine: @unchecked Sendable {
     func stop() {
         DispatchQueue.main.async {
             self.removeEndObserver()
+            self.removeFailureObserver()
+            self.removeStallObserver()
             self.removeTimeObserver()
             self.state.resourceLoader?.cancelAll()
             self.state.resourceLoader = nil
             self.state.currentAsset = nil
             self.state.activeGeneration = 0
             self.state.playbackStartedAt = nil
+            self.state.onFailure = nil
+            self.state.onStall = nil
             self.state.player?.pause()
             self.state.player?.replaceCurrentItem(with: nil)
         }
@@ -143,27 +162,84 @@ final class MainQueueAudioEngine: @unchecked Sendable {
         generation: Int,
         seekTo seconds: TimeInterval?,
         onEnd: @escaping @Sendable () -> Void,
+        onFailure: (@Sendable () -> Void)?,
+        onStall: (@Sendable () -> Void)?,
         completion: ((AVPlayer) -> Void)? = nil
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
         removeEndObserver()
+        removeFailureObserver()
+        cancelStallTimeout()
         state.resourceLoader?.cancelAll()
         state.activeGeneration = generation
         state.playbackStartedAt = Date()
+        state.onFailure = onFailure
+        state.onStall = onStall
+        state.isNetworkItem = !url.isFileURL
 
         let player = ensurePlayer()
         let item = makePlayerItem(url: url, resourceLoader: resourceLoader)
         installEndObserver(for: item, generation: generation, onEnd: onEnd)
+        installFailureObserver(for: item, generation: generation)
+        installStallObserver(on: player, generation: generation)
         player.replaceCurrentItem(with: item)
 
         if let seconds {
-            let time = CMTime(seconds: seconds, preferredTimescale: 600)
-            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            seekWhenReady(item: item, player: player, seconds: seconds) {
                 completion?(player)
             }
         } else {
             completion?(player)
         }
+    }
+
+    /// Seek only after the new item is ready — seeking immediately after replaceCurrentItem
+    /// often lands early/zero and sounds like a multi-second rewind.
+    private func seekWhenReady(
+        item: AVPlayerItem,
+        player: AVPlayer,
+        seconds: TimeInterval,
+        completion: @escaping () -> Void
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+
+        var didFinish = false
+        var observation: NSKeyValueObservation?
+
+        let finishSeek = { [weak player] in
+            guard !didFinish else { return }
+            didFinish = true
+            observation?.invalidate()
+            observation = nil
+
+            guard let player else {
+                completion()
+                return
+            }
+            let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+            // Slight tolerance avoids decoder keyframe snap that feels like a jump-back.
+            let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+            player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { _ in
+                completion()
+            }
+        }
+
+        if item.status == .readyToPlay {
+            finishSeek()
+            return
+        }
+
+        observation = item.observe(\.status, options: [.new]) { observed, _ in
+            switch observed.status {
+            case .readyToPlay, .failed:
+                DispatchQueue.main.async(execute: finishSeek)
+            default:
+                break
+            }
+        }
+
+        // Safety: don't hang forever if status never flips.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: finishSeek)
     }
 
     private func makePlayerItem(
@@ -189,7 +265,8 @@ final class MainQueueAudioEngine: @unchecked Sendable {
 
     private func configure(_ item: AVPlayerItem) {
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
-        item.preferredForwardBufferDuration = 60
+        // Balance: fast enough start, enough headroom to avoid underrun glitches on Wi‑Fi blips.
+        item.preferredForwardBufferDuration = 8
     }
 
     private func installEndObserver(
@@ -216,6 +293,61 @@ final class MainQueueAudioEngine: @unchecked Sendable {
         }
     }
 
+    private func installFailureObserver(for item: AVPlayerItem, generation: Int) {
+        state.failureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            guard generation == self.state.activeGeneration else { return }
+            PlayerDebugLog.warn("AVPlayerItem failed gen=\(generation)", category: "Player")
+            self.cancelStallTimeout()
+            let handler = self.state.onFailure
+            DispatchQueue.main.async {
+                handler?()
+            }
+        }
+    }
+
+    private func installStallObserver(on player: AVPlayer, generation: Int) {
+        state.timeControlObserver?.invalidate()
+        state.timeControlObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            guard let self else { return }
+            guard generation == self.state.activeGeneration else { return }
+            guard self.state.isNetworkItem else {
+                self.cancelStallTimeout()
+                return
+            }
+
+            if player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                self.scheduleStallTimeout(generation: generation)
+            } else {
+                self.cancelStallTimeout()
+            }
+        }
+    }
+
+    private func scheduleStallTimeout(generation: Int) {
+        cancelStallTimeout()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard generation == self.state.activeGeneration else { return }
+            guard self.state.isNetworkItem else { return }
+            guard self.state.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+            PlayerDebugLog.warn("AVPlayer stalled gen=\(generation)", category: "Player")
+            let handler = self.state.onStall
+            handler?()
+        }
+        state.stallWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + stallTimeout, execute: work)
+    }
+
+    private func cancelStallTimeout() {
+        state.stallWorkItem?.cancel()
+        state.stallWorkItem = nil
+    }
+
     private func removeTimeObserver() {
         if let timeObserver = state.timeObserver, let player = state.player {
             player.removeTimeObserver(timeObserver)
@@ -230,12 +362,25 @@ final class MainQueueAudioEngine: @unchecked Sendable {
         }
     }
 
+    private func removeFailureObserver() {
+        if let failureObserver = state.failureObserver {
+            NotificationCenter.default.removeObserver(failureObserver)
+            state.failureObserver = nil
+        }
+    }
+
+    private func removeStallObserver() {
+        cancelStallTimeout()
+        state.timeControlObserver?.invalidate()
+        state.timeControlObserver = nil
+    }
+
     @discardableResult
     private func ensurePlayer() -> AVPlayer {
         dispatchPrecondition(condition: .onQueue(.main))
         if let player = state.player { return player }
         let player = AVPlayer()
-        player.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = true
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         state.player = player
         return player

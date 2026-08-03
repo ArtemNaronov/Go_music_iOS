@@ -173,11 +173,20 @@ struct RadioResponse: Codable, Sendable {
     let items: [Track]
     let totalAvailable: Int
     let returned: Int
+    /// Например `"llm"` для mood-радио.
+    let source: String?
+    let mood: String?
 
     enum CodingKeys: String, CodingKey {
         case items
         case totalAvailable = "total_available"
         case returned
+        case source
+        case mood
+    }
+
+    var isLLMSourced: Bool {
+        source?.lowercased() == "llm"
     }
 }
 
@@ -192,12 +201,34 @@ struct SearchResponse: Codable, Sendable {
     let tracks: [Track]
 }
 
+struct LLMHealthResponse: Decodable, Sendable {
+    let ok: Bool?
+    let available: Bool?
+    let status: String?
+    let model: String?
+    let message: String?
+    let error: String?
+
+    var isHealthy: Bool {
+        if let ok { return ok }
+        if let available { return available }
+        if let status {
+            let normalized = status.lowercased()
+            return normalized == "ok" || normalized == "healthy" || normalized == "up" || normalized == "ready"
+        }
+        // HTTP 200 без явного флага — считаем доступным.
+        return error == nil
+    }
+}
+
 struct RadioQuery: Sendable, Equatable {
     var limit: Int = 20
     var exclude: [String] = []
     var artistID: String?
     var station: String?
     var seed: String?
+    /// Mood-радио через LLM, например «спокойный вечер».
+    var mood: String?
 }
 
 struct PaginatedResponse<T: Codable & Sendable>: Codable, Sendable {

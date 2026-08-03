@@ -24,6 +24,7 @@ struct ConnectionSetupView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .disabled(viewModel.isConnecting)
+                    .tint(VinylTheme.champagne)
                 } footer: {
                     Text("Scan the QR code from your GoMusic server to connect instantly.")
                 }

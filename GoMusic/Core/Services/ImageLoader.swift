@@ -7,18 +7,18 @@ import UIKit
 actor ImageLoader {
     private let requestBuilder: APIRequestBuilder
     private let session: URLSession
-    private var memoryCache: [String: CacheEntry] = [:]
-    private var memoryAccessOrder: [String] = []
+    /// Cost-limited; purged under memory pressure (unlike a Dictionary of UIImages).
+    private let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 80
+        return cache
+    }()
     private var inflight: [String: Task<UIImage?, Never>] = [:]
     private let diskCacheDirectory: URL
-    private let maxMemoryEntries = 120
     private let maxDiskBytes: Int64 = 200 * 1024 * 1024
 
-    private struct CacheEntry {
-        let image: UIImage
-    }
-
-    init(requestBuilder: APIRequestBuilder, session: URLSession = .shared) {
+    init(requestBuilder: APIRequestBuilder, session: URLSession = AppURLSessions.images) {
         self.requestBuilder = requestBuilder
         self.session = session
 
@@ -28,15 +28,17 @@ actor ImageLoader {
     }
 
     func image(forAlbumID albumID: String, coverPath: String? = nil, maxPixelSize: CGFloat = 512) async -> UIImage? {
-        let cacheKey = "album-cover-\(albumID)-\(coverPath ?? "")-\(Int(maxPixelSize))"
-        return await loadImage(cacheKey: cacheKey, maxPixelSize: maxPixelSize) {
+        let pixelSize = Self.normalizedPixelSize(maxPixelSize)
+        let cacheKey = "album-cover-\(albumID)-\(coverPath ?? "")-\(Int(pixelSize))"
+        return await loadImage(cacheKey: cacheKey, maxPixelSize: pixelSize) {
             try requestBuilder.buildCoverRequest(forAlbumID: albumID, coverPath: coverPath)
         }
     }
 
     func image(forTrackID trackID: String, maxPixelSize: CGFloat = 512) async -> UIImage? {
-        let cacheKey = "track-cover-\(trackID)-\(Int(maxPixelSize))"
-        return await loadImage(cacheKey: cacheKey, maxPixelSize: maxPixelSize) {
+        let pixelSize = Self.normalizedPixelSize(maxPixelSize)
+        let cacheKey = "track-cover-\(trackID)-\(Int(pixelSize))"
+        return await loadImage(cacheKey: cacheKey, maxPixelSize: pixelSize) {
             try requestBuilder.buildCoverRequest(forTrackID: trackID)
         }
     }
@@ -60,20 +62,28 @@ actor ImageLoader {
             task.cancel()
         }
         inflight.removeAll()
-        memoryCache.removeAll()
-        memoryAccessOrder.removeAll()
+        memoryCache.removeAllObjects()
         try? FileManager.default.removeItem(at: diskCacheDirectory)
         try? FileManager.default.createDirectory(at: diskCacheDirectory, withIntermediateDirectories: true)
     }
 
     // MARK: - Private
 
+    /// Collapse near-duplicate sizes so the same cover isn't stored 4–6 times in RAM.
+    private nonisolated static func normalizedPixelSize(_ size: CGFloat) -> CGFloat {
+        switch size {
+        case ...160: return 128
+        case ...320: return 256
+        default: return 512
+        }
+    }
+
     private func loadImage(
         cacheKey: String,
         maxPixelSize: CGFloat,
         requestProvider: () throws -> URLRequest
     ) async -> UIImage? {
-        if let cached = await cachedImage(forKey: cacheKey) {
+        if let cached = await cachedImage(forKey: cacheKey, maxPixelSize: maxPixelSize) {
             return cached
         }
 
@@ -106,7 +116,7 @@ actor ImageLoader {
         maxPixelSize: CGFloat,
         request: URLRequest
     ) async -> UIImage? {
-        if let cached = await cachedImage(forKey: cacheKey) {
+        if let cached = await cachedImage(forKey: cacheKey, maxPixelSize: maxPixelSize) {
             return cached
         }
 
@@ -130,19 +140,16 @@ actor ImageLoader {
         }
     }
 
-    private func cachedImage(forKey key: String) async -> UIImage? {
-        if let memory = memoryCache[key] {
-            touchMemoryKey(key)
-            return memory.image
+    private func cachedImage(forKey key: String, maxPixelSize: CGFloat) async -> UIImage? {
+        let nsKey = key as NSString
+        if let memory = memoryCache.object(forKey: nsKey) {
+            return memory
         }
 
         let fileURL = diskURL(forKey: key)
+        let pixelSize = maxPixelSize
         let image = await Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: fileURL),
-                  let image = UIImage(data: data) else {
-                return nil as UIImage?
-            }
-            return image
+            Self.downsampledImage(fromFile: fileURL, maxPixelSize: pixelSize)
         }.value
 
         guard let image else { return nil }
@@ -208,23 +215,14 @@ actor ImageLoader {
     }
 
     private func insertMemory(_ image: UIImage, forKey key: String) {
-        memoryCache[key] = CacheEntry(image: image)
-        touchMemoryKey(key)
-        evictMemoryIfNeeded()
+        let cost = Self.memoryCost(for: image)
+        memoryCache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
-    private func touchMemoryKey(_ key: String) {
-        if let index = memoryAccessOrder.firstIndex(of: key) {
-            memoryAccessOrder.remove(at: index)
-        }
-        memoryAccessOrder.append(key)
-    }
-
-    private func evictMemoryIfNeeded() {
-        while memoryCache.count > maxMemoryEntries, let oldest = memoryAccessOrder.first {
-            memoryAccessOrder.removeFirst()
-            memoryCache.removeValue(forKey: oldest)
-        }
+    private nonisolated static func memoryCost(for image: UIImage) -> Int {
+        let width = Int(image.size.width * image.scale)
+        let height = Int(image.size.height * image.scale)
+        return max(width * height * 4, 1)
     }
 
     private func diskURL(forKey key: String) -> URL {
@@ -238,7 +236,18 @@ actor ImageLoader {
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
             return UIImage(data: data)
         }
+        return thumbnail(from: source, maxPixelSize: maxPixelSize) ?? UIImage(data: data)
+    }
 
+    private nonisolated static func downsampledImage(fromFile url: URL, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
+            return nil
+        }
+        return thumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func thumbnail(from source: CGImageSource, maxPixelSize: CGFloat) -> UIImage? {
         let thumbOptions = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
@@ -247,7 +256,7 @@ actor ImageLoader {
         ] as CFDictionary
 
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions) else {
-            return UIImage(data: data)
+            return nil
         }
         return UIImage(cgImage: cgImage)
     }

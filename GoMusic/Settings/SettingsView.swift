@@ -77,6 +77,10 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .scrollContentBackground(.hidden)
+            .background(VinylTheme.void.ignoresSafeArea())
+            .toolbarBackground(VinylTheme.void, for: .navigationBar)
+            .preferredColorScheme(.dark)
             .task {
                 await viewModel.refreshCacheSize()
             }

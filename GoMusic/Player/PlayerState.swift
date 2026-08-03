@@ -10,6 +10,8 @@ final class PlayerState {
     private(set) var isPlaying = false
     private(set) var isShuffled = false
     private(set) var isRadioMode = false
+    /// Radio kept alive on downloaded likes while the network is down.
+    private(set) var isOfflineRadioFallback = false
     private(set) var radioTitle: String?
     private(set) var radioKind: RadioKind?
     private(set) var radioContextID: String?
@@ -19,6 +21,7 @@ final class PlayerState {
         case station
         case artist
         case seed
+        case mood
     }
     private(set) var repeatMode: RepeatMode = .off
     private(set) var currentTime: TimeInterval = 0
@@ -89,7 +92,12 @@ final class PlayerState {
             radioTitle = nil
             radioKind = nil
             radioContextID = nil
+            isOfflineRadioFallback = false
         }
+    }
+
+    func setOfflineRadioFallback(_ value: Bool) {
+        isOfflineRadioFallback = value
     }
     func setRepeatMode(_ mode: RepeatMode) { repeatMode = mode }
     func setCurrentTime(_ time: TimeInterval) { currentTime = time }

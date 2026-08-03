@@ -207,6 +207,7 @@ final class APIClient: Sendable {
         case 200...299:
             return
         case 401:
+            NotificationCenter.default.post(name: AppNotification.unauthorized, object: nil)
             throw APIError.unauthorized(message)
         case 404:
             throw APIError.notFound

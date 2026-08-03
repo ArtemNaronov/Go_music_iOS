@@ -2,12 +2,19 @@ import Foundation
 
 final class MusicRepository: Sendable {
     private let apiClient: APIClient
+    private let historyStore: LocalHistoryStore
     private let pageSize: Int
 
     private let cache = MusicRepositoryCache()
+    private let llmHealthTTL: TimeInterval = 5 * 60
 
-    init(apiClient: APIClient, pageSize: Int = 30) {
+    init(
+        apiClient: APIClient,
+        historyStore: LocalHistoryStore = LocalHistoryStore(),
+        pageSize: Int = 30
+    ) {
         self.apiClient = apiClient
+        self.historyStore = historyStore
         self.pageSize = pageSize
     }
 
@@ -82,6 +89,29 @@ final class MusicRepository: Sendable {
         return response.items
     }
 
+    /// `true`, если `GET /api/llm/health` отвечает успешно. Кэш ~5 минут.
+    func isLLMAvailable(forceRefresh: Bool = false) async -> Bool {
+        if !forceRefresh, let cached = await cache.llmHealth(ttl: llmHealthTTL) {
+            return cached
+        }
+
+        let available: Bool
+        do {
+            let response: LLMHealthResponse = try await apiClient.request(.llmHealth)
+            available = response.isHealthy
+        } catch {
+            do {
+                _ = try await apiClient.requestData(.llmHealth)
+                available = true
+            } catch {
+                available = false
+            }
+        }
+
+        await cache.setLLMHealth(available)
+        return available
+    }
+
     func search(query: String, limit: Int = 20) async throws -> SearchResponse {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -111,8 +141,7 @@ final class MusicRepository: Sendable {
     }
 
     func fetchRecentlyPlayedTracks(limit: Int = 10) async throws -> [Track] {
-        _ = limit
-        return []
+        historyStore.recentlyPlayed(limit: limit)
     }
 
     func fetchRandomAlbums(limit: Int = 10) async throws -> [Album] {
@@ -170,6 +199,7 @@ final class MusicRepository: Sendable {
 
 private actor MusicRepositoryCache {
     private var albumTracksCache: [String: [Track]] = [:]
+    private var llmHealthCache: (value: Bool, at: Date)?
 
     func albumTracks(forAlbumID albumID: String) -> [Track]? { albumTracksCache[albumID] }
 
@@ -177,7 +207,20 @@ private actor MusicRepositoryCache {
         albumTracksCache[albumID] = tracks
     }
 
+    func llmHealth(ttl: TimeInterval) -> Bool? {
+        guard let cache = llmHealthCache,
+              Date().timeIntervalSince(cache.at) < ttl else {
+            return nil
+        }
+        return cache.value
+    }
+
+    func setLLMHealth(_ value: Bool) {
+        llmHealthCache = (value, Date())
+    }
+
     func clear() {
         albumTracksCache = [:]
+        llmHealthCache = nil
     }
 }

@@ -18,6 +18,9 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: viewModel.route)
+        .onReceive(NotificationCenter.default.publisher(for: AppNotification.unauthorized)) { _ in
+            viewModel.handleUnauthorized()
+        }
     }
 }
 
