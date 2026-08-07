@@ -3,6 +3,7 @@ import Foundation
 enum APIError: LocalizedError, Equatable {
     case invalidURL
     case unauthorized(String?)
+    case forbidden(String?)
     case notFound
     case serverError(statusCode: Int, message: String?)
     case decodingFailed
@@ -14,7 +15,9 @@ enum APIError: LocalizedError, Equatable {
         case .invalidURL:
             "Invalid server URL."
         case .unauthorized(let message):
-            message ?? "Invalid or expired token. Check your Bearer Token."
+            message ?? "Invalid or expired token. Scan a new QR code."
+        case .forbidden(let message):
+            message ?? "This action is not allowed for this connection."
         case .notFound:
             "Resource not found."
         case .serverError(let statusCode, let message):

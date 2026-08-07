@@ -1,19 +1,19 @@
 import Foundation
 
-/// Локальная история: недавно сыгранные треки и mood-запросы.
+/// Локальная история: недавно сыгранные треки и mood-запросы (per sourceId).
 final class LocalHistoryStore: @unchecked Sendable {
-    private enum Keys {
-        static let recentlyPlayed = "com.gomusic.history.recentlyPlayed"
-        static let recentMoods = "com.gomusic.history.recentMoods"
-    }
-
     private let defaults: UserDefaults
     private let lock = NSLock()
     private let maxPlayed = 40
     private let maxMoods = 8
+    private let sourceIDProvider: () -> UUID?
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        sourceIDProvider: @escaping () -> UUID? = { nil }
+    ) {
         self.defaults = defaults
+        self.sourceIDProvider = sourceIDProvider
     }
 
     func recordPlayed(_ track: Track) {
@@ -48,7 +48,7 @@ final class LocalHistoryStore: @unchecked Sendable {
         if items.count > maxMoods {
             items = Array(items.prefix(maxMoods))
         }
-        defaults.set(items, forKey: Keys.recentMoods)
+        defaults.set(items, forKey: moodsKeyUnlocked())
     }
 
     func recentMoods(limit: Int = 5) -> [String] {
@@ -57,26 +57,80 @@ final class LocalHistoryStore: @unchecked Sendable {
         return Array(loadMoodsUnlocked().prefix(max(limit, 0)))
     }
 
-    func clear() {
+    func clear(sourceId: UUID? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        defaults.removeObject(forKey: Keys.recentlyPlayed)
-        defaults.removeObject(forKey: Keys.recentMoods)
+        let id = sourceId ?? sourceIDProvider()
+        if let id {
+            defaults.removeObject(forKey: Self.playedKey(for: id))
+            defaults.removeObject(forKey: Self.moodsKey(for: id))
+        } else {
+            defaults.removeObject(forKey: LegacyKeys.recentlyPlayed)
+            defaults.removeObject(forKey: LegacyKeys.recentMoods)
+        }
+    }
+
+    /// Move pre-multi-source history under the migrated first profile.
+    func migrateLegacyIfNeeded(to sourceId: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let playedKey = Self.playedKey(for: sourceId)
+        let moodsKey = Self.moodsKey(for: sourceId)
+
+        if defaults.data(forKey: playedKey) == nil,
+           let legacy = defaults.data(forKey: LegacyKeys.recentlyPlayed) {
+            defaults.set(legacy, forKey: playedKey)
+            defaults.removeObject(forKey: LegacyKeys.recentlyPlayed)
+        }
+
+        if defaults.stringArray(forKey: moodsKey) == nil,
+           let legacy = defaults.stringArray(forKey: LegacyKeys.recentMoods) {
+            defaults.set(legacy, forKey: moodsKey)
+            defaults.removeObject(forKey: LegacyKeys.recentMoods)
+        }
     }
 
     // MARK: - Private
 
+    private enum LegacyKeys {
+        static let recentlyPlayed = "com.gomusic.history.recentlyPlayed"
+        static let recentMoods = "com.gomusic.history.recentMoods"
+    }
+
+    private static func playedKey(for sourceId: UUID) -> String {
+        "com.gomusic.history.\(sourceId.uuidString).recentlyPlayed"
+    }
+
+    private static func moodsKey(for sourceId: UUID) -> String {
+        "com.gomusic.history.\(sourceId.uuidString).recentMoods"
+    }
+
+    private func playedKeyUnlocked() -> String {
+        if let id = sourceIDProvider() {
+            return Self.playedKey(for: id)
+        }
+        return LegacyKeys.recentlyPlayed
+    }
+
+    private func moodsKeyUnlocked() -> String {
+        if let id = sourceIDProvider() {
+            return Self.moodsKey(for: id)
+        }
+        return LegacyKeys.recentMoods
+    }
+
     private func loadPlayedUnlocked() -> [Track] {
-        guard let data = defaults.data(forKey: Keys.recentlyPlayed) else { return [] }
+        guard let data = defaults.data(forKey: playedKeyUnlocked()) else { return [] }
         return (try? JSONDecoder().decode([Track].self, from: data)) ?? []
     }
 
     private func savePlayedUnlocked(_ tracks: [Track]) {
         guard let data = try? JSONEncoder().encode(tracks) else { return }
-        defaults.set(data, forKey: Keys.recentlyPlayed)
+        defaults.set(data, forKey: playedKeyUnlocked())
     }
 
     private func loadMoodsUnlocked() -> [String] {
-        defaults.stringArray(forKey: Keys.recentMoods) ?? []
+        defaults.stringArray(forKey: moodsKeyUnlocked()) ?? []
     }
 }

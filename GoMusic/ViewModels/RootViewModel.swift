@@ -10,26 +10,44 @@ enum AppRoute: Equatable {
 @MainActor
 final class RootViewModel {
     private(set) var route: AppRoute
+    /// Banner when active source needs a new QR.
+    var sourceAuthMessage: String?
 
     private let settingsRepository: SettingsRepository
+    private let dependencies: AppDependencies
 
-    init(settingsRepository: SettingsRepository) {
-        self.settingsRepository = settingsRepository
+    init(dependencies: AppDependencies) {
+        self.dependencies = dependencies
+        self.settingsRepository = dependencies.settingsRepository
         self.route = settingsRepository.isConfigured ? .main : .connectionSetup
     }
 
     func onConnectionEstablished() {
+        sourceAuthMessage = nil
         route = .main
     }
 
     func onLogout() {
-        settingsRepository.clear()
-        route = .connectionSetup
+        Task {
+            await dependencies.removeAllSources()
+            sourceAuthMessage = nil
+            route = .connectionSetup
+        }
     }
 
-    /// Сбрасывает сессию только из основного приложения (не на экране Connect).
-    func handleUnauthorized() {
+    /// Per-source 401 — never wipe other connections.
+    func handleSourceUnauthorized(sourceIdRaw: String?) {
         guard route == .main else { return }
-        onLogout()
+        let sourceId = sourceIdRaw.flatMap(UUID.init(uuidString:))
+        dependencies.handleSourceUnauthorized(sourceId: sourceId)
+
+        let name = dependencies.settingsRepository.activeProfile?.displayName ?? "Server"
+        if sourceId == nil || sourceId == settingsRepository.activeSourceId {
+            sourceAuthMessage = "“\(name)” needs a new QR code."
+        }
+
+        if !settingsRepository.isConfigured {
+            route = .connectionSetup
+        }
     }
 }

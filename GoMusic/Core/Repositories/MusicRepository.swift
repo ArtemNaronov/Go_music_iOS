@@ -172,6 +172,14 @@ final class MusicRepository: Sendable {
         }
     }
 
+    func about() async throws -> ServerAbout {
+        try await apiClient.about()
+    }
+
+    func pingServer() async throws -> ServerAbout? {
+        try await apiClient.pingServer()
+    }
+
     func invalidateCache() async {
         await cache.clear()
     }

@@ -103,18 +103,7 @@ struct ConnectionSetupView: View {
 
 #Preview {
     ConnectionSetupView(
-        viewModel: ConnectionSetupViewModel(
-            settingsRepository: SettingsRepository(
-                settingsService: SettingsService(),
-                keychainService: KeychainService()
-            ),
-            apiClient: APIClient(
-                settingsRepository: SettingsRepository(
-                    settingsService: SettingsService(),
-                    keychainService: KeychainService()
-                )
-            )
-        ),
+        viewModel: ConnectionSetupViewModel(dependencies: AppDependencies()),
         onConnected: {}
     )
 }

@@ -8,31 +8,26 @@ final class SettingsViewModel {
     var bearerToken = ""
     var isTestingConnection = false
     var isRescanning = false
+    var isSwitchingSource = false
     var statusMessage: String?
     var isError = false
+    var profiles: [ServerProfile] = []
+    var activeSourceId: UUID?
+    var displayNameForActive = ""
 
+    private let dependencies: AppDependencies
     private let settingsRepository: SettingsRepository
     private let musicRepository: MusicRepository
     private let imageLoader: ImageLoader
     private let streamCacheService: StreamCacheService
 
-    init(
-        settingsRepository: SettingsRepository,
-        musicRepository: MusicRepository,
-        imageLoader: ImageLoader,
-        streamCacheService: StreamCacheService
-    ) {
-        self.settingsRepository = settingsRepository
-        self.musicRepository = musicRepository
-        self.imageLoader = imageLoader
-        self.streamCacheService = streamCacheService
-
-        if let url = settingsRepository.serverURL {
-            serverURLText = url.absoluteString
-        }
-        if let token = settingsRepository.bearerToken {
-            bearerToken = token
-        }
+    init(dependencies: AppDependencies) {
+        self.dependencies = dependencies
+        self.settingsRepository = dependencies.settingsRepository
+        self.musicRepository = dependencies.musicRepository
+        self.imageLoader = dependencies.imageLoader
+        self.streamCacheService = dependencies.streamCacheService
+        reloadFromStore()
     }
 
     var cacheSizeText = "—"
@@ -41,8 +36,23 @@ final class SettingsViewModel {
         Bundle.appVersion
     }
 
+    var canRescan: Bool {
+        settingsRepository.canRescanActiveSource
+    }
+
+    func reloadFromStore() {
+        profiles = settingsRepository.profiles
+        activeSourceId = settingsRepository.activeSourceId
+        if let profile = settingsRepository.activeProfile {
+            serverURLText = profile.baseURL.absoluteString
+            displayNameForActive = profile.displayName
+        }
+        if let token = settingsRepository.bearerToken {
+            bearerToken = token
+        }
+    }
     func saveSettings() async {
-        guard let serverURL = URL.normalized(from: serverURLText) else {
+        guard let serverURL = URL.normalizedSource(from: serverURLText) else {
             showError(APIError.invalidURL.errorDescription ?? "Invalid URL")
             return
         }
@@ -54,9 +64,15 @@ final class SettingsViewModel {
         }
 
         do {
-            try settingsRepository.save(
-                settings: ConnectionSettings(serverURL: serverURL, bearerToken: token)
+            _ = try await dependencies.connect(
+                settings: ConnectionSettings(
+                    serverURL: serverURL,
+                    bearerToken: token,
+                    displayName: displayNameForActive.isEmpty ? nil : displayNameForActive,
+                    inviteID: settingsRepository.activeProfile?.inviteID
+                )
             )
+            reloadFromStore()
             showSuccess("Settings saved.")
         } catch {
             showError(error.localizedDescription)
@@ -67,17 +83,25 @@ final class SettingsViewModel {
         isTestingConnection = true
         defer { isTestingConnection = false }
 
-        await saveSettingsSilently()
-
         do {
-            try await musicRepository.testConnection()
-            showSuccess("Connection successful.")
-        } catch {
-            showError((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            await dependencies.pingActiveSource()
+            if settingsRepository.activeProfile?.lastError == .unauthorized {
+                showError("Invalid or revoked token. Scan a new QR code.")
+            } else if settingsRepository.activeProfile?.lastError == .offline {
+                showError("Server is unreachable.")
+            } else {
+                showSuccess("Connection successful.")
+            }
+            reloadFromStore()
         }
     }
 
     func rescanLibrary() async {
+        guard canRescan else {
+            showError("Rescan is only available for host connections.")
+            return
+        }
+
         isRescanning = true
         defer { isRescanning = false }
 
@@ -88,9 +112,35 @@ final class SettingsViewModel {
             } else {
                 showSuccess("Library rescan started.")
             }
+        } catch APIError.forbidden {
+            showError("Rescan requires a host token.")
         } catch {
             showError((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
+    }
+
+    func setActive(_ profile: ServerProfile) async {
+        guard profile.id != activeSourceId else { return }
+        isSwitchingSource = true
+        defer { isSwitchingSource = false }
+
+        let ok = await dependencies.setActiveSource(profile.id)
+        reloadFromStore()
+        if ok {
+            showSuccess("Switched to \(profile.displayName).")
+        } else {
+            showError("Could not switch source.")
+        }
+    }
+
+    func remove(_ profile: ServerProfile) async -> Bool {
+        await dependencies.removeSource(profile.id)
+        reloadFromStore()
+        if !settingsRepository.isConfigured {
+            return true
+        }
+        showSuccess("Removed \(profile.displayName).")
+        return false
     }
 
     func refreshCacheSize() async {
@@ -99,36 +149,11 @@ final class SettingsViewModel {
         cacheSizeText = ByteCountFormatterHelper.string(from: imageBytes + audioBytes)
     }
 
-    func clearImageCache() async {
-        await imageLoader.clearCache()
-        await refreshCacheSize()
-        showSuccess("Image cache cleared.")
-    }
-
-    func clearAudioCache() async {
-        await streamCacheService.clearCache()
-        await refreshCacheSize()
-        showSuccess("Audio cache cleared.")
-    }
-
     func clearAllCache() async {
         await imageLoader.clearCache()
         await streamCacheService.clearCache()
         await refreshCacheSize()
         showSuccess("All caches cleared.")
-    }
-
-    private func saveSettingsSilently() async {
-        guard let serverURL = URL.normalized(from: serverURLText),
-              !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        try? settingsRepository.save(
-            settings: ConnectionSettings(
-                serverURL: serverURL,
-                bearerToken: bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        )
     }
 
     private var statusDismissTask: Task<Void, Never>?

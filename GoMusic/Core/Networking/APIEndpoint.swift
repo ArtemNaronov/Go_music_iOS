@@ -23,6 +23,7 @@ enum APIEndpoint {
     case radio(RadioQuery)
     case llmHealth
     case rescan
+    case about
 
     var path: String {
         switch self {
@@ -54,6 +55,8 @@ enum APIEndpoint {
             "/api/llm/health"
         case .rescan:
             "/api/rescan"
+        case .about:
+            "/api/about"
         }
     }
 

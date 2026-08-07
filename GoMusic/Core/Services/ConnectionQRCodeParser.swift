@@ -52,11 +52,18 @@ enum ConnectionQRCodeParser {
         guard let token = query["token"] ?? query["bearer_token"], !token.isEmpty else {
             throw ParseError.missingToken
         }
-        guard let serverURL = URL.normalized(from: urlString) else {
+        guard let serverURL = URL.normalizedSource(from: urlString) else {
             throw ParseError.invalidURL
         }
 
-        return ConnectionSettings(serverURL: serverURL, bearerToken: token)
+        let name = query["name"]
+        let inviteID = query["invite_id"] ?? query["inviteid"]
+        return ConnectionSettings(
+            serverURL: serverURL,
+            bearerToken: token,
+            displayName: name,
+            inviteID: inviteID
+        )
     }
 
     private static func parseJSON(_ string: String) throws -> ConnectionSettings {
@@ -69,11 +76,16 @@ enum ConnectionQRCodeParser {
         guard let token = payload.resolvedToken, !token.isEmpty else {
             throw ParseError.missingToken
         }
-        guard let serverURL = URL.normalized(from: urlString) else {
+        guard let serverURL = URL.normalizedSource(from: urlString) else {
             throw ParseError.invalidURL
         }
 
-        return ConnectionSettings(serverURL: serverURL, bearerToken: token)
+        return ConnectionSettings(
+            serverURL: serverURL,
+            bearerToken: token,
+            displayName: payload.name,
+            inviteID: payload.inviteID
+        )
     }
 
     private static func parseHTTPURLWithToken(_ string: String) throws -> ConnectionSettings {
@@ -89,16 +101,23 @@ enum ConnectionQRCodeParser {
             throw ParseError.missingToken
         }
 
-        components.queryItems = queryItems.filter { $0.name.lowercased() != "token" }
-        if components.queryItems?.isEmpty == true {
-            components.queryItems = nil
-        }
+        let name = queryItems.first { $0.name.lowercased() == "name" }?.value
+        let inviteID = queryItems.first {
+            let key = $0.name.lowercased()
+            return key == "invite_id" || key == "inviteid"
+        }?.value
 
-        guard let serverURL = components.url ?? URL.normalized(from: string) else {
+        components.queryItems = nil
+        guard let serverURL = URL.normalizedSource(from: components.string ?? string) else {
             throw ParseError.invalidURL
         }
 
-        return ConnectionSettings(serverURL: serverURL, bearerToken: token)
+        return ConnectionSettings(
+            serverURL: serverURL,
+            bearerToken: token,
+            displayName: name,
+            inviteID: inviteID
+        )
     }
 
     private static func queryDictionary(from components: URLComponents) -> [String: String] {
@@ -117,6 +136,8 @@ private struct QRPayload: Decodable {
     let serverURL: String?
     let token: String?
     let bearerToken: String?
+    let name: String?
+    let inviteID: String?
 
     enum CodingKeys: String, CodingKey {
         case url
@@ -124,6 +145,8 @@ private struct QRPayload: Decodable {
         case serverURL = "server_url"
         case token
         case bearerToken = "bearer_token"
+        case name
+        case inviteID = "invite_id"
     }
 
     var resolvedURL: String? {

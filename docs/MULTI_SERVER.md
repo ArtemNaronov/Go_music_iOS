@@ -2,7 +2,28 @@
 
 Цель: пользователи поднимают свои сервера, делятся QR, слушатели подключают **несколько** источников и (во 2-й фазе) смотрят объединённый каталог.
 
+**Статус бэкенда Phase 1: готов.**  
+**Статус iOS Phase 1: реализовано** (мульти-source клиент, switcher, namespaces, per-source 401). Invite CRUD на телефоне не нужен.
+
 Фаза 3 (дедуп, cross-server radio, глобальные лайки) — **вне scope**.
+
+---
+
+## iOS Phase 1 — что сделано
+
+| Шаг | Статус |
+|-----|--------|
+| `ServerProfile` + Keychain `bearerToken.<uuid>` + migration | ✅ |
+| Parser: `name` / `invite_id` | ✅ |
+| Connect = add/upsert + `/api/about` handshake | ✅ |
+| Active source → `APIClient` (live из `SettingsRepository`) | ✅ |
+| Switcher UI + clear player on switch | ✅ |
+| Per-source history / likes / audio+image cache | ✅ |
+| Ping `/api/about` + badges | ✅ |
+| Disconnect one source + per-source 401 (не wipe all) | ✅ |
+| Rescan скрыт для `inv_*` | ✅ |
+
+Ключевые типы/файлы: `ServerProfile.swift`, `ServerProfileStore.swift`, `SourceHandshake.swift`, `SettingsRepository` (multi), Settings → Libraries.
 
 ---
 
@@ -10,268 +31,287 @@
 
 | Роль | Что делает |
 |------|------------|
-| **Хост** | Кладёт музыку на свой ПК, поднимает backend, выдаёт invite QR друзьям |
-| **Слушатель** | Сканирует один или много QR, слушает библиотеки друзей |
-| **Клиент** | Хранит список подключений; стримит всегда с конкретного `source` |
-
-Ключевое правило идентичности:
+| **Хост** | Музыка на ПК, backend, invite QR из GUI |
+| **Слушатель (iOS)** | Сканирует один или много QR, слушает, переключает источники |
+| **Клиент** | Список подключений; стрим всегда с конкретного `source` |
 
 ```text
-sourceId  = стабильный id профиля на устройстве (UUID)
-trackRef  = { sourceId, trackId }   // trackId остаётся id с того backend
-streamURL = source.baseURL + /api/tracks/{trackId}/stream?token=...
+sourceId  = UUID профиля на устройстве
+trackRef  = { sourceId, trackId }
+stream    = baseURL + /api/tracks/{trackId}/stream  (+ Bearer или ?token=)
 ```
 
-Треки/альбомы с разных серверов **никогда** не схлопываются по голому `id`.
+Треки с разных серверов **никогда** не схлопываются по голому `id`.  
+`TrackRef` заложить уже в Phase 1 (queue / cache / likes), даже если UI source ещё не показывает.
 
 ---
 
-## Phase 1 — Несколько подключений + переключатель
+## Контракты бэкенда (готово)
 
-Ценность: «добавил друга → переключился → слушаю его библиотеку». Объединения каталога ещё нет.
+### Auth
 
-### Клиент (iOS)
-
-1. **Модель `ServerProfile`**
-   - `id: UUID`
-   - `displayName` (из QR / ручной ввод / hostname)
-   - `baseURL`
-   - `token` (Keychain, namespaced по `id`)
-   - `createdAt`, `lastUsedAt`
-   - `isActive` / отдельное поле `activeSourceId`
-
-2. **`ServerProfileStore`**
-   - Список профилей в UserDefaults / файле
-   - Токены только в Keychain (`bearerToken.<sourceId>`)
-   - Миграция текущего одиночного `serverURL` + `bearerToken` → один профиль
-
-3. **Connect UX**
-   - QR / ручной ввод **добавляет** источник, не затирает остальные
-   - Дубликат по нормализованному `baseURL` → обновить токен / имя, не плодить клоны
-   - Опционально: имя «Машина Артёма» при добавлении
-
-4. **Source switcher**
-   - В Settings или шапке Collection: список серверов + «сделать активным»
-   - На активный сервер переводится весь текущий стек: `APIClient`, repos, radio, CarPlay
-   - При смене источника: остановить/очистить очередь плеера (или явно спросить), сбросить in-memory VM state
-
-5. **Данные per-source**
-   - `LocalHistoryStore` → ключи с `sourceId`
-   - `VinylLikedStore` / downloads / stream pin → namespace по `sourceId`
-   - Image/audio cache keys включать `sourceId` (или origin host), чтобы не смешивать обложки
-
-6. **Статус источника**
-   - При активации / pull-to-refresh: лёгкий ping (`GET /api/tracks?limit=1` или новый health)
-   - Offline / 401 → бейдж «недоступен» / «нужен новый код»; остальные источники живы
-
-7. **Disconnect**
-   - Удалить один профиль + его token + локальные likes/history/downloads этого source
-   - «Disconnect all» — опционально
-
-8. **QR payload (совместимость)**
-   - Поддержать текущие форматы (`gomusic://`, JSON `{server,token}`, URL`?token=`)
-   - Расширить опциональными полями: `name`, `invite_id` (когда появится на бэке)
-
-### Backend (Phase 1)
-
-Можно стартовать Phase 1 клиента на **текущем shared token**, но для безопасного шаринга с друзьями бэкенду желательно:
-
-| # | Доработка | Зачем |
-|---|-----------|--------|
-| B1 | **Invites / share tokens** (отдельно от admin token) | Не светить главный `config.token` друзьям |
-| B2 | `POST /api/invites` (admin) → `{ id, token, qr_payload, expires_at?, max_uses? }` | Хост создаёт код для друга |
-| B3 | `GET /api/invites` + `DELETE /api/invites/{id}` (admin) | Список и revoke |
-| B4 | Auth middleware: принимать **admin token или активный invite token** | Друг слушает без admin-секрета |
-| B5 | Права invite: **read-only** (GET library/stream/cover/search/radio/stations/llm health); **запрет** `POST /api/rescan` и будущих admin-ручек | Гость не трогает сервер |
-| B6 | Расширить QR JSON: `{ "server", "token", "name?", "invite_id?" }` | Красивое имя в клиенте |
-| B7 | `GET /api/server` или `/api/about` → `{ name, version }` (можно без auth или с любым валидным token) | Подпись источника в UI, ping |
-| B8 | Аудит (опционально): last_used_at на invite | Понять, каким кодом пользуются |
-
-Минимум, без которого шаринг «для друзей» остаётся хрупким: **B1–B5**.  
-B6–B7 сильно улучшают UX; B8 — по желанию.
-
-Обратная совместимость: admin `token` из `config.yaml` продолжает работать как сейчас.
-
-### Критерии готовности Phase 1
-
-- [ ] Можно добавить ≥2 сервера сканом QR
-- [ ] Переключатель меняет активную библиотеку end-to-end (полки, поиск, плеер, stream)
-- [ ] Лайки/история/кэш не протекают между источниками
-- [ ] 401/offline на одном источнике не выкидывает остальные
-- [ ] Миграция со старого одиночного подключения бесшовная
-
----
-
-## Phase 2 — Объединённый каталог
-
-Ценность: не переключаться вручную — полки и поиск собирают треки со **всех online** источников; плеер знает, откуда стримить.
-
-### Клиент (iOS)
-
-1. **`SourceAware` модели в UI-слое**
-   - Обёртки или поля: `sourceId`, `sourceName` рядом с `Track` / `Album` / `Artist`
-   - Везде для playback/navigation использовать `(sourceId, id)`, не голый `id`
-
-2. **Routing API**
-   - `APIClient` / thin `MultiSourceMusicRepository`: метод принимает `sourceId` **или** fan-out по активным online sources
-   - Для каждого source — свой baseURL + token (пул клиентов или параметров на запрос)
-
-3. **Merged Collection**
-   - Recently Played — merge локальных историй всех sources, sort by time, показать бейдж источника
-   - Recently Added — parallel fetch `sort=-modified_at` по sources, merge + tag
-   - Liked Songs — concat per-source likes (без дедупа)
-   - Go Radio / Mood / Stations — **остаются на выбранном «radio source»** или на активном primary (не кросс-серверный mix; это фаза 3)
-
-4. **Merged Search / Artists**
-   - Параллельные запросы, секции или плоский список с подписью источника
-   - Пагинация: per-source cursors/pages, UI «Load more» либо догрузка по source
-
-5. **Album / playback**
-   - Открытие альбома всегда в контексте `sourceId`
-   - Queue items несут `sourceId`; `PlayerService` резолвит stream/cover через нужный клиент
-
-6. **UX статусов**
-   - Частичный offline: показать доступные sources, тихий skip упавших
-   - Фильтр «только: Artem / Masha / All»
-
-7. **CarPlay (минимум Phase 2)**
-   - Либо список sources → библиотека выбранного
-   - Либо плоские топ-полки с префиксом имени источника  
-   Полноценный merge в CarPlay можно упростить относительно телефона.
-
-### Backend (Phase 2)
-
-Каталог уже отдаёт всё нужное **по одному серверу**. Для merge на клиенте дополнительно желательно:
-
-| # | Доработка | Зачем |
-|---|-----------|--------|
-| B9 | Стабильные **opaque ids** треков/альбомов/артистов (уже есть — зафиксировать в контракте: id не переиспользуются после rescan) | Иначе `trackRef` на клиенте протухает |
-| B10 | `GET /api/about` с `name`, `library_track_count`, `server_time` | Быстрый статус в merged UI |
-| B11 | Корректные `Cache-Control` / ETag на list endpoints (опционально) | Дешевле параллельный refresh многих sources |
-| B12 | Invite token: rate limit на stream/API | Защита хоста от жадного гостя |
-| B13 | Опционально header `X-GoMusic-Client` / request id в логах | Дебаг мультиклиентского доступа |
-
-Не требуется на бэке в Phase 2:
-
-- federation protocol между серверами;
-- глобальный поиск по чужим инстансам;
-- общая учётка слушателя;
-- дедуп контента между хостами.
-
-### Критерии готовности Phase 2
-
-- [ ] Collection/Search показывают материалы нескольких online sources с подписью «чей»
-- [ ] Тап по треку играет **с правильного** сервера (проверять разными токенами)
-- [ ] Like/download остаются per-source
-- [ ] Один offline source не ломает ленту остальных
-- [ ] Переключатель/фильтр «All vs one» работает
-
----
-
-## Порядок работ (рекомендуемый)
-
-```text
-Backend:  B1–B5 (invites)  →  B6–B7 (QR name + about)
-Client:   migrations + ServerProfileStore + switcher (Phase 1)
-Client:   per-source history/likes/cache
-─── ship Phase 1 ───
-Client:   trackRef + multi APIClient + merged shelves/search (Phase 2)
-Backend:  B9–B12 по мере необходимости
-─── ship Phase 2 ───
+```http
+Authorization: Bearer <token>
+# или
+GET /api/...?token=<token>
 ```
 
-Параллелить можно: invites на бэке и `ServerProfileStore` на клиенте (Phase 1 сначала принимает и admin token, и invite token).
+| Token | Library GET / stream / radio / about | `POST /api/rescan` | Invite admin API |
+|-------|--------------------------------------|--------------------|------------------|
+| admin (`config.token`) | yes | yes | yes |
+| invite (`inv_…`) | yes | **403** | **403** |
+| invalid / revoked / expired | 401 | 401 | 401 |
 
----
+Клиент **не различает** admin vs invite для listening — оба валидные bearer.  
+Нужно корректно обрабатывать **401** (переподключить этот source) и **403** на rescan (скрыть Rescan для гостя).
 
-## Контракт QR (целевой)
+Эвристика UX: `token.hasPrefix("inv_")` → не показывать Rescan (без пробного admin-call).
 
-Обратная совместимость с текущим парсером обязательна.
+### QR payload
 
 ```json
 {
   "server": "http://192.0.2.50:8080",
-  "token": "inv_...",
+  "token": "inv_… или admin-token",
   "name": "Artem's Library",
-  "invite_id": "01H..."
+  "invite_id": "deadbeef…"
 }
 ```
 
-Deep link (опционально позже):
+- `name`, `invite_id` — optional; старый `{server,token}` обязан работать  
+- Также: `gomusic://…`, URL `?token=`
 
-```text
-gomusic://connect?url=http://192.0.2.50:8080&token=inv_...&name=Artem%27s%20Library
+### `GET /api/about`
+
+Требует Bearer (admin или invite):
+
+```json
+{
+  "name": "Artem's Library",
+  "version": "dev",
+  "library_track_count": 1234,
+  "server_time": "2026-08-03T12:00:00Z"
+}
 ```
+
+Использовать как:
+
+1. Health после connect / при активации  
+2. Обновление `displayName`, если локальное имя пустое  
+3. Phase 2: бейдж «N треков»
+
+Fallback (старый сервер без `/api/about`): `GET /api/tracks?limit=1`.
+
+### Invite admin API
+
+Создание / список / revoke — **только хост (GUI)**. Listener-клиент только принимает QR.
 
 ---
 
-## Черновик API invites (бэкенд)
+## Модели (Phase 1)
 
-Админские ручки — только admin `config.token`.
-
-### `POST /api/invites`
-
-```json
-// request (всё опционально кроме, возможно, name)
-{
-  "name": "For Masha",
-  "expires_in_hours": 168,
-  "max_uses": null
+```swift
+struct ServerProfile: Identifiable, Codable, Equatable {
+    let id: UUID                    // стабильный sourceId на устройстве
+    var displayName: String
+    var baseURL: URL                // нормализованный origin, без trailing slash
+    var inviteID: String?           // из QR, опционально
+    var createdAt: Date
+    var lastUsedAt: Date
+    var lastReachableAt: Date?
+    var lastError: SourceError?     // .offline / .unauthorized / nil
 }
 
-// response
-{
-  "id": "01HXYZ...",
-  "name": "For Masha",
-  "token": "inv_...",
-  "created_at": "2026-08-03T12:00:00Z",
-  "expires_at": "2026-08-10T12:00:00Z",
-  "max_uses": null,
-  "use_count": 0,
-  "qr": {
-    "server": "http://192.0.2.50:8080",
-    "token": "inv_...",
-    "name": "Artem's Library",
-    "invite_id": "01HXYZ..."
-  }
+enum SourceError: String, Codable {
+    case offline
+    case unauthorized   // 401 — нужен новый QR
+}
+
+// token НЕ в Codable — только Keychain:
+// key = "bearerToken.<sourceId.uuidString>"
+
+struct TrackRef: Hashable, Codable {
+    let sourceId: UUID
+    let trackId: String
+}
+
+struct ServerAbout: Decodable {
+    let name: String?
+    let version: String?
+    let libraryTrackCount: Int?
+    let serverTime: Date?
 }
 ```
 
-### `GET /api/invites`
+Нормализация URL для дедупа: lowercase host, убрать default port, trim `/`, scheme как в QR.
 
-Список invite metadata **без** повторной выдачи raw token после create (или показывать один раз — зафиксировать политику).
+---
 
-### `DELETE /api/invites/{id}`
+## Store / DI
 
-Revoke: дальнейшие запросы с этим token → `401`.
+| Было | Сделать |
+|------|---------|
+| один `serverURL` + `bearerToken` | `ServerProfileStore` + `activeSourceId` |
+| один `APIClient` | фабрика `APIClient(for: profile)` / `setActive(sourceId)` |
+| `LocalHistoryStore`, `VinylLikedStore`, downloads, image cache | namespace ключей `sourceId` |
+| `ConnectionSetupView` overwrite | add source; upsert по `normalizedBaseURL` |
+| `ConnectionQRCodeParser` | decode `name`, `invite_id` |
 
-### Auth behavior
+**Миграция (один раз):** если есть старый URL+token и store пуст → один `ServerProfile`, token в Keychain, `activeSourceId = id`.
 
-| Token type | Library GET / stream | `POST /api/rescan` | Invite admin API |
-|------------|----------------------|--------------------|------------------|
-| Admin (`config.token`) | yes | yes | yes |
-| Invite | yes | **no** (403) | **no** (403) |
-| Invalid / expired / revoked | 401 | 401 | 401 |
+### Минимальные протоколы (Phase 1 → 2)
+
+```swift
+protocol MusicServing {
+    var sourceId: UUID { get }
+    func about() async throws -> ServerAbout
+    // существующие: artists, albums, tracks, search, radio, streamURL(trackId), …
+}
+
+protocol MultiSourceCatalog {
+    var active: MusicServing { get }
+    func setActive(_ id: UUID) async
+    // Phase 2:
+    // func onlineSources() -> [MusicServing]
+    // func mergedSearch(_ q: String) async -> [SourceTagged<SearchHit>]
+}
+```
+
+Phase 1: `AppDependencies` держит один `active: MusicServing` и умеет его сменить.
+
+---
+
+## Connect flow
+
+1. Parse QR → `(server, token, name?, invite_id?)`  
+2. Handshake: `GET {server}/api/about` с Bearer  
+   - **200** → `displayName = qr.name ?? about.name ?? host`  
+   - **401** → «Неверный или отозванный код» (не сохранять / не обновлять token)  
+   - network fail → сохранить с `lastError = .offline` или спросить пользователя  
+3. Upsert по нормализованному `baseURL`: обновить token / name / inviteID; **тот же UUID**, если URL совпал  
+4. Не затирать другие профили  
+5. Опционально сразу `setActive`
+
+**Disconnect одного source:** профиль + Keychain token + likes / history / downloads / cache **только этого** `sourceId`.
+
+---
+
+## Source switcher
+
+`setActive(sourceId)`:
+
+1. Stop player / clear queue (или confirm)  
+2. `activeSourceId = sourceId`; `lastUsedAt = now`  
+3. Rebuild `APIClient` + repos с baseURL+token  
+4. Reset Collection / Search / Radio VMs  
+5. Ping `/api/about` → обновить `lastError` / `displayName`
+
+CarPlay Phase 1: только **active** source (как сейчас, от выбранного профиля).
+
+Rescan в Settings: скрыть, если `token.hasPrefix("inv_")` (или на 403 — hide / ignore).
+
+---
+
+## Ошибки (критично)
+
+| Ситуация | UI |
+|----------|-----|
+| offline / timeout | бейдж «недоступен» на **этом** source; остальные живы |
+| 401 на API | «Нужен новый код» + CTA пересканировать QR (upsert token того же profile) |
+| 403 на rescan | тихо ignore / hide control |
+| 401 mid-stream | stop + banner для этого source |
+
+**Нельзя:** один 401 → wipe всего Keychain / «disconnected» для всех sources.  
+Текущий `AppNotification.unauthorized` → полный logout нужно сузить до **per-source unauthorized**.
+
+---
+
+## Phase 1 — порядок работ на iOS
+
+1. `ServerProfile` + Keychain namespace + migration  
+2. Parser: `name` / `invite_id`  
+3. Connect = add / upsert + `/api/about` handshake  
+4. Active source → весь `APIClient` stack  
+5. Switcher UI + clear player on switch  
+6. Per-source history / likes / cache keys (+ `TrackRef` в queue)  
+7. Ping `/api/about` + badges  
+8. Disconnect one source + fix 401 (не глобальный wipe)
+
+### DoD Phase 1
+
+- [ ] ≥2 сервера через QR  
+- [ ] Switcher e2e: collection, search, play, stream  
+- [ ] Нет утечки likes / history / cache между sources  
+- [ ] Offline / 401 локальны одному source  
+- [ ] Миграция со старого одиночного подключения бесшовная  
+- [ ] Invite-токен: Rescan скрыт; listening работает  
+
+---
+
+## Phase 2 — после ship Phase 1
+
+Бэкенд для merge почти не нужен (`/api/about` уже есть).
+
+На клиенте:
+
+- UI-модели с `sourceId` / `sourceName`  
+- Fan-out GET по online sources: merge Recently Played / Added / Liked / Search  
+- Queue items = `TrackRef`; `PlayerService` резолвит client по `sourceId`  
+- Radio / Mood — только **primary / active** (кросс-сервер = Phase 3)  
+- Фильтр All vs one source  
+- CarPlay: sources list → библиотека **или** полки с префиксом имени  
+
+### DoD Phase 2
+
+- [ ] Merged shelves / search с подписью источника  
+- [ ] Play всегда с правильного сервера  
+- [ ] Like / download per-source  
+- [ ] Один offline source не ломает остальных  
+
+---
+
+## Что iOS делать не должен
+
+- Создавать / revoke invites  
+- Дедуп альбомов между серверами  
+- Кросс-серверный radio  
+- Глобальные лайки «между серверами»  
+
+---
+
+## Checklist файлов (Phase 1)
+
+| Область | Файлы / точки |
+|---------|----------------|
+| Модели | новый `ServerProfile.swift`, `TrackRef`, `ServerAbout`; расширить `ConnectionSettings` или заменить |
+| Store | новый `ServerProfileStore`; Keychain keys `bearerToken.<uuid>` |
+| Миграция | `SettingsRepository` / `SettingsService` → один профиль |
+| QR | `ConnectionQRCodeParser` — `name`, `invite_id` |
+| Connect UI | `ConnectionSetupView`, `ConnectionSetupViewModel` — add/upsert |
+| DI | `AppDependencies`, `AppServices` — active `MusicServing` / recreate clients |
+| API | `APIClient`, `APIEndpoint` — `about`; factory per profile |
+| 401 | `APIClient` + `AppNotification` + `RootViewModel` — per-source, не wipe all |
+| Switcher | Settings и/или Collection header |
+| Player | `PlayerService` queue / stream с `sourceId` (= active в Phase 1) |
+| History / likes | `LocalHistoryStore`, `VinylLikedStore`, `LikedLibraryService`, `StreamCacheService`, `ImageLoader` |
+| Settings | Rescan hide for `inv_`; Disconnect → remove one / manage sources |
+| CarPlay | брать active profile из store |
+
+Порядок PR (рекомендуемый):
+
+1. Models + store + Keychain + migration (без UI)  
+2. Parser + about endpoint + connect upsert  
+3. Active source wiring в DI / repos  
+4. Switcher + player clear + 401 fix  
+5. Per-source persistence namespaces  
+6. Badges + disconnect one  
 
 ---
 
 ## Вне scope (Phase 3+)
 
-- Дедуп одного альбома у двух друзей
-- Единый Mood/Go Radio по всем библиотекам
-- Глобальные лайки «между серверами»
-- Центральные аккаунты слушателей / cloud sync
-- Discovery чужих серверов без QR
-
----
-
-## Связанные места в iOS сейчас
-
-| Сейчас (один сервер) | Менять в Phase 1–2 |
-|----------------------|--------------------|
-| `SettingsRepository` / Keychain single token | multi profile + namespaced tokens |
-| `ConnectionSetupView` overwrite connect | add-source flow |
-| `AppDependencies` один `APIClient` | active source + (Phase 2) multi clients |
-| `LocalHistoryStore` / `VinylLikedStore` | keys per `sourceId` |
-| `PlayerService` stream URL | resolve via `sourceId` on queue item |
-| `ConnectionQRCodeParser` | optional `name` / `invite_id` |
+- Дедуп контента между хостами  
+- Единый Mood / Go Radio по всем библиотекам  
+- Глобальные лайки / cloud sync  
+- Центральные аккаунты слушателей  
+- Discovery без QR  

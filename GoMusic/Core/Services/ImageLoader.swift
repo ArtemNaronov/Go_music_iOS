@@ -7,6 +7,7 @@ import UIKit
 actor ImageLoader {
     private let requestBuilder: APIRequestBuilder
     private let session: URLSession
+    private let cacheNamespaceProvider: @Sendable () -> String
     /// Cost-limited; purged under memory pressure (unlike a Dictionary of UIImages).
     private let memoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -18,9 +19,14 @@ actor ImageLoader {
     private let diskCacheDirectory: URL
     private let maxDiskBytes: Int64 = 200 * 1024 * 1024
 
-    init(requestBuilder: APIRequestBuilder, session: URLSession = AppURLSessions.images) {
+    init(
+        requestBuilder: APIRequestBuilder,
+        session: URLSession = AppURLSessions.images,
+        cacheNamespaceProvider: @escaping @Sendable () -> String = { "legacy" }
+    ) {
         self.requestBuilder = requestBuilder
         self.session = session
+        self.cacheNamespaceProvider = cacheNamespaceProvider
 
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskCacheDirectory = base.appending(path: "ImageCache", directoryHint: .isDirectory)
@@ -29,7 +35,7 @@ actor ImageLoader {
 
     func image(forAlbumID albumID: String, coverPath: String? = nil, maxPixelSize: CGFloat = 512) async -> UIImage? {
         let pixelSize = Self.normalizedPixelSize(maxPixelSize)
-        let cacheKey = "album-cover-\(albumID)-\(coverPath ?? "")-\(Int(pixelSize))"
+        let cacheKey = "\(cacheNamespaceProvider())-album-cover-\(albumID)-\(coverPath ?? "")-\(Int(pixelSize))"
         return await loadImage(cacheKey: cacheKey, maxPixelSize: pixelSize) {
             try requestBuilder.buildCoverRequest(forAlbumID: albumID, coverPath: coverPath)
         }
@@ -37,7 +43,7 @@ actor ImageLoader {
 
     func image(forTrackID trackID: String, maxPixelSize: CGFloat = 512) async -> UIImage? {
         let pixelSize = Self.normalizedPixelSize(maxPixelSize)
-        let cacheKey = "track-cover-\(trackID)-\(Int(pixelSize))"
+        let cacheKey = "\(cacheNamespaceProvider())-track-cover-\(trackID)-\(Int(pixelSize))"
         return await loadImage(cacheKey: cacheKey, maxPixelSize: pixelSize) {
             try requestBuilder.buildCoverRequest(forTrackID: trackID)
         }

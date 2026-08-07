@@ -84,6 +84,9 @@
 		B10000000000000000000084 /* LikedSongsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000084 /* LikedSongsViewModel.swift */; };
 		B10000000000000000000085 /* LikedSongsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000085 /* LikedSongsView.swift */; };
 		B10000000000000000000086 /* AppURLSessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000086 /* AppURLSessions.swift */; };
+		B10000000000000000000087 /* ServerProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000087 /* ServerProfile.swift */; };
+		B10000000000000000000088 /* ServerProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000088 /* ServerProfileStore.swift */; };
+		B10000000000000000000089 /* SourceHandshake.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000089 /* SourceHandshake.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -166,6 +169,9 @@
 		F10000000000000000000084 /* LikedSongsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LikedSongsViewModel.swift; sourceTree = "<group>"; };
 		F10000000000000000000085 /* LikedSongsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LikedSongsView.swift; sourceTree = "<group>"; };
 		F10000000000000000000086 /* AppURLSessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppURLSessions.swift; sourceTree = "<group>"; };
+		F10000000000000000000087 /* ServerProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerProfile.swift; sourceTree = "<group>"; };
+		F10000000000000000000088 /* ServerProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerProfileStore.swift; sourceTree = "<group>"; };
+		F10000000000000000000089 /* SourceHandshake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceHandshake.swift; sourceTree = "<group>"; };
 		P10000000000000000000001 /* GoMusic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GoMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -317,6 +323,7 @@
 			children = (
 				F10000000000000000000007 /* MusicModels.swift */,
 				F10000000000000000000008 /* ConnectionSettings.swift */,
+				F10000000000000000000087 /* ServerProfile.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -333,6 +340,8 @@
 				F10000000000000000000080 /* VinylLikedStore.swift */,
 				F10000000000000000000082 /* NetworkReachability.swift */,
 				F10000000000000000000083 /* LikedLibraryService.swift */,
+				F10000000000000000000088 /* ServerProfileStore.swift */,
+				F10000000000000000000089 /* SourceHandshake.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -649,6 +658,9 @@
 				B10000000000000000000084 /* LikedSongsViewModel.swift in Sources */,
 				B10000000000000000000085 /* LikedSongsView.swift in Sources */,
 				B10000000000000000000086 /* AppURLSessions.swift in Sources */,
+				B10000000000000000000087 /* ServerProfile.swift in Sources */,
+				B10000000000000000000088 /* ServerProfileStore.swift in Sources */,
+				B10000000000000000000089 /* SourceHandshake.swift in Sources */,
 				B10000000000000000000051 /* AppServices.swift in Sources */,
 				B10000000000000000000052 /* AppDelegate.swift in Sources */,
 				B10000000000000000000053 /* CarPlaySceneDelegate.swift in Sources */,

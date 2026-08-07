@@ -126,6 +126,20 @@ final class PlayerService {
         refreshNowPlayingPlaybackState()
     }
 
+    /// Stops playback and clears queue — used on source switch / disconnect.
+    func stopAndClearSession() {
+        playbackTask?.cancel()
+        coverTask?.cancel()
+        radioRefillTask?.cancel()
+        cacheTask?.cancel()
+        playbackGeneration += 1
+        clearRadioSession()
+        engine.stop()
+        state.clearSession()
+        dismissNowPlaying()
+        nowPlayingCenter.clear()
+    }
+
     func next() {
         guard !state.queue.isEmpty else { return }
         PlayerDebugLog.log("next()")

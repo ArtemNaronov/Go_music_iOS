@@ -174,7 +174,9 @@ Mood-радио: `GET /api/radio?mood=спокойный вечер&limit=20` �
 
 ## Авторизация (401)
 
-При HTTP 401 из основного приложения сессия сбрасывается (`AppNotification.unauthorized`) и открывается экран Connect. На экране настройки соединения 401 не выкидывает наружу.
+Сейчас при HTTP 401 сессия сбрасывается (`AppNotification.unauthorized`) и открывается Connect. На экране настройки соединения 401 не выкидывает наружу.
+
+После multi-source (Phase 1) 401 должен быть **локален одному источнику** («нужен новый QR»), без wipe остальных подключений. Подробности: [docs/MULTI_SERVER.md](docs/MULTI_SERVER.md).
 
 ## CarPlay
 
@@ -189,10 +191,10 @@ Entitlement: `GoMusic-CarPlay.entitlements` (`carplay-audio`).
 
 | Данные | Где хранятся |
 |--------|--------------|
-| Bearer-токен | Keychain (кэш в памяти в `SettingsRepository`) |
-| URL сервера | UserDefaults |
-| Recently Played / mood history | UserDefaults (`LocalHistoryStore`) |
-| Liked tracks (метаданные) | UserDefaults (`VinylLikedStore`) |
+| Bearer-токен | Keychain (кэш в памяти в `SettingsRepository`; Phase 1 → `bearerToken.<sourceId>`) |
+| URL сервера | UserDefaults (Phase 1 → список `ServerProfile`) |
+| Recently Played / mood history | UserDefaults (`LocalHistoryStore`; Phase 1 → per source) |
+| Liked tracks (метаданные) | UserDefaults (`VinylLikedStore`; Phase 1 → per source) |
 | Аудиокэш / pinned downloads | Caches/`AudioCache` |
 | Кэш обложек | Caches/`ImageCache` |
 
@@ -204,8 +206,11 @@ Entitlement: `GoMusic-CarPlay.entitlements` (`carplay-audio`).
 
 ## Multi-server sharing (план)
 
-Шаринг библиотек между личными серверами друзей (несколько QR → несколько источников → объединённый каталог): см. [docs/MULTI_SERVER.md](docs/MULTI_SERVER.md).  
-Фаза 3 (дедуп / cross-server radio) пока вне scope.
+Шаринг библиотек между личными серверами друзей: [docs/MULTI_SERVER.md](docs/MULTI_SERVER.md).
+
+- **Backend Phase 1 готов** (invites, `/api/about`, QR с `name` / `invite_id`).  
+- **iOS:** мульти-source клиент + switcher; invite CRUD на телефоне не нужен.  
+- Фаза 3 (дедуп / cross-server radio) вне scope.
 
 ## Git
 

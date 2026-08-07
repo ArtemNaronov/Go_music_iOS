@@ -119,6 +119,7 @@ struct APIRequestBuilder: @unchecked Sendable {
 }
 
 final class APIClient: Sendable {
+    private let settingsRepository: SettingsRepository
     private let requestBuilder: APIRequestBuilder
     private let session: URLSession
     private let decoder: JSONDecoder
@@ -129,6 +130,7 @@ final class APIClient: Sendable {
         session: URLSession = .shared,
         decoder: JSONDecoder = .apiDecoder
     ) {
+        self.settingsRepository = settingsRepository
         self.requestBuilder = requestBuilder ?? APIRequestBuilder(settingsRepository: settingsRepository)
         self.session = session
         self.decoder = decoder
@@ -152,6 +154,23 @@ final class APIClient: Sendable {
         let request = try requestBuilder.buildRequest(for: endpoint)
         let (data, _) = try await perform(request)
         return try decodeArray(data, as: type)
+    }
+
+    func about() async throws -> ServerAbout {
+        try await request(.about)
+    }
+
+    /// Prefers `/api/about`, falls back to a tiny tracks page for older servers.
+    func pingServer() async throws -> ServerAbout? {
+        do {
+            return try await about()
+        } catch APIError.notFound {
+            try await testConnection()
+            return nil
+        } catch APIError.decodingFailed {
+            try await testConnection()
+            return nil
+        }
     }
 
     /// Проверка подключения — запрашиваем одну страницу треков.
@@ -207,8 +226,18 @@ final class APIClient: Sendable {
         case 200...299:
             return
         case 401:
-            NotificationCenter.default.post(name: AppNotification.unauthorized, object: nil)
+            var userInfo: [AnyHashable: Any] = [:]
+            if let sourceId = settingsRepository.activeSourceId {
+                userInfo[AppNotification.UserInfoKey.sourceId] = sourceId.uuidString
+            }
+            NotificationCenter.default.post(
+                name: AppNotification.sourceUnauthorized,
+                object: nil,
+                userInfo: userInfo
+            )
             throw APIError.unauthorized(message)
+        case 403:
+            throw APIError.forbidden(message)
         case 404:
             throw APIError.notFound
         default:

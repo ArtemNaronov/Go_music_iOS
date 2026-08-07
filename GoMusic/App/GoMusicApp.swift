@@ -7,7 +7,7 @@ struct GoMusicApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(viewModel: RootViewModel(settingsRepository: dependencies.settingsRepository))
+            RootView(viewModel: RootViewModel(dependencies: dependencies))
                 .environment(dependencies)
         }
     }

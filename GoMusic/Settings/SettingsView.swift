@@ -3,11 +3,42 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var viewModel: SettingsViewModel
     let onLogout: () -> Void
+    var onAddSource: (() -> Void)?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Server") {
+                Section("Libraries") {
+                    ForEach(viewModel.profiles) { profile in
+                        SourceRow(
+                            profile: profile,
+                            isActive: profile.id == viewModel.activeSourceId,
+                            onActivate: {
+                                Task { await viewModel.setActive(profile) }
+                            },
+                            onRemove: {
+                                Task {
+                                    let shouldLogout = await viewModel.remove(profile)
+                                    if shouldLogout {
+                                        onLogout()
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    if let onAddSource {
+                        Button {
+                            onAddSource()
+                        } label: {
+                            Label("Add Library (QR or URL)", systemImage: "plus.circle.fill")
+                        }
+                    }
+                }
+
+                Section("Active Server") {
+                    TextField("Display Name", text: $viewModel.displayNameForActive)
+
                     TextField("Server URL", text: $viewModel.serverURLText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -17,7 +48,7 @@ struct SettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    Button("Save Settings") {
+                    Button("Save / Update Active") {
                         Task { await viewModel.saveSettings() }
                     }
 
@@ -35,19 +66,21 @@ struct SettingsView: View {
                     .disabled(viewModel.isTestingConnection)
                 }
 
-                Section("Library") {
-                    Button {
-                        Task { await viewModel.rescanLibrary() }
-                    } label: {
-                        HStack {
-                            Text("Rescan Library")
-                            Spacer()
-                            if viewModel.isRescanning {
-                                ProgressView()
+                if viewModel.canRescan {
+                    Section("Library") {
+                        Button {
+                            Task { await viewModel.rescanLibrary() }
+                        } label: {
+                            HStack {
+                                Text("Rescan Library")
+                                Spacer()
+                                if viewModel.isRescanning {
+                                    ProgressView()
+                                }
                             }
                         }
+                        .disabled(viewModel.isRescanning)
                     }
-                    .disabled(viewModel.isRescanning)
                 }
 
                 Section("Cache") {
@@ -71,7 +104,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Button("Disconnect", role: .destructive) {
+                    Button("Disconnect All", role: .destructive) {
                         onLogout()
                     }
                 }
@@ -81,8 +114,13 @@ struct SettingsView: View {
             .background(VinylTheme.void.ignoresSafeArea())
             .toolbarBackground(VinylTheme.void, for: .navigationBar)
             .preferredColorScheme(.dark)
+            .disabled(viewModel.isSwitchingSource)
             .task {
+                viewModel.reloadFromStore()
                 await viewModel.refreshCacheSize()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AppNotification.activeSourceDidChange)) { _ in
+                viewModel.reloadFromStore()
             }
             .overlay(alignment: .bottom) {
                 if let message = viewModel.statusMessage {
@@ -93,6 +131,66 @@ struct SettingsView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.25), value: viewModel.statusMessage)
+        }
+    }
+}
+
+private struct SourceRow: View {
+    let profile: ServerProfile
+    let isActive: Bool
+    let onActivate: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.displayName.isEmpty ? profile.hostLabel : profile.displayName)
+                        .font(.body.weight(.semibold))
+                    Text(profile.baseURL.absoluteString)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if isActive {
+                    Text("Active")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(VinylTheme.champagne)
+                }
+            }
+
+            HStack(spacing: 8) {
+                statusBadge
+                Spacer()
+                if !isActive {
+                    Button("Use", action: onActivate)
+                        .font(.caption.weight(.semibold))
+                }
+                Button("Remove", role: .destructive, action: onRemove)
+                    .font(.caption.weight(.semibold))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        switch profile.lastError {
+        case .unauthorized:
+            Label("Needs new QR", systemImage: "key.slash")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.orange)
+        case .offline:
+            Label("Unavailable", systemImage: "wifi.slash")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        case nil:
+            if profile.lastReachableAt != nil {
+                Label("OK", systemImage: "checkmark.circle")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+            }
         }
     }
 }

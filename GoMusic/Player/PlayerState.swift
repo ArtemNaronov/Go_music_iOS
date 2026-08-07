@@ -119,6 +119,24 @@ final class PlayerState {
         coverToken += 1
     }
 
+    func clearSession() {
+        queue = []
+        currentIndex = nil
+        currentTrack = nil
+        isPlaying = false
+        isShuffled = false
+        isRadioMode = false
+        isOfflineRadioFallback = false
+        radioTitle = nil
+        radioKind = nil
+        radioContextID = nil
+        currentTime = 0
+        duration = 0
+        isLoading = false
+        playbackError = nil
+        resetCover()
+    }
+
     private func resetCover() {
         coverImage = nil
         coverTrackID = currentTrack?.id

@@ -4,13 +4,18 @@ import Foundation
 actor StreamCacheService {
     private enum Keys {
         static let pinnedIDs = "com.gomusic.cache.pinnedTrackIDs"
+        static func pinnedIDs(for sourceKey: String) -> String {
+            "com.gomusic.cache.\(sourceKey).pinnedTrackIDs"
+        }
     }
 
     private let session: URLSession
-    private let cacheDirectory: URL
+    private let rootCacheDirectory: URL
+    private var cacheDirectory: URL
     private var inflight: [String: Task<URL, Error>] = [:]
     private let maxCacheBytes: Int64
     private var pinnedIDs: Set<String>
+    private var sourceKey = "legacy"
 
     init(session: URLSession = .shared, maxCacheBytes: Int64 = 2 * 1024 * 1024 * 1024) {
         self.session = session
@@ -18,8 +23,43 @@ actor StreamCacheService {
         self.pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.pinnedIDs) ?? [])
 
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        cacheDirectory = base.appending(path: "AudioCache", directoryHint: .isDirectory)
+        rootCacheDirectory = base.appending(path: "AudioCache", directoryHint: .isDirectory)
+        cacheDirectory = rootCacheDirectory
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    func setSourceId(_ sourceId: UUID?) {
+        let newKey = sourceId?.uuidString ?? "legacy"
+        guard newKey != sourceKey else { return }
+        sourceKey = newKey
+        if let sourceId {
+            cacheDirectory = rootCacheDirectory.appending(path: sourceId.uuidString, directoryHint: .isDirectory)
+            try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+            migrateLegacyFilesIfNeeded(into: cacheDirectory)
+            pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.pinnedIDs(for: newKey)) ?? [])
+            // One-shot: adopt legacy global pins when namespaced set is empty.
+            if pinnedIDs.isEmpty,
+               let legacy = UserDefaults.standard.stringArray(forKey: Keys.pinnedIDs),
+               !legacy.isEmpty {
+                pinnedIDs = Set(legacy)
+                persistPinnedIDs()
+                UserDefaults.standard.removeObject(forKey: Keys.pinnedIDs)
+            }
+        } else {
+            cacheDirectory = rootCacheDirectory
+            pinnedIDs = Set(UserDefaults.standard.stringArray(forKey: Keys.pinnedIDs) ?? [])
+        }
+    }
+
+    func removeAllData(for sourceId: UUID) {
+        let dir = rootCacheDirectory.appending(path: sourceId.uuidString, directoryHint: .isDirectory)
+        try? FileManager.default.removeItem(at: dir)
+        UserDefaults.standard.removeObject(forKey: Keys.pinnedIDs(for: sourceId.uuidString))
+        if sourceKey == sourceId.uuidString {
+            pinnedIDs = []
+            inflight.values.forEach { $0.cancel() }
+            inflight.removeAll()
+        }
     }
 
     func cachedURL(for track: Track) -> URL? {
@@ -308,6 +348,30 @@ actor StreamCacheService {
     }
 
     private func persistPinnedIDs() {
-        UserDefaults.standard.set(Array(pinnedIDs), forKey: Keys.pinnedIDs)
+        if sourceKey == "legacy" {
+            UserDefaults.standard.set(Array(pinnedIDs), forKey: Keys.pinnedIDs)
+        } else {
+            UserDefaults.standard.set(Array(pinnedIDs), forKey: Keys.pinnedIDs(for: sourceKey))
+        }
+    }
+
+    private func migrateLegacyFilesIfNeeded(into directory: URL) {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: rootCacheDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey]
+        ) else {
+            return
+        }
+
+        for url in files {
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDirectory { continue }
+            let destination = directory.appending(path: url.lastPathComponent)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                try? FileManager.default.moveItem(at: url, to: destination)
+            }
+        }
     }
 }

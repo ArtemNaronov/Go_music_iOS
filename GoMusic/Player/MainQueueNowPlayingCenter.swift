@@ -34,6 +34,12 @@ final class MainQueueNowPlayingCenter: @unchecked Sendable {
         }
     }
 
+    func clear() {
+        onMainQueue {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
+    }
+
     private func onMainQueue(_ work: @escaping () -> Void) {
         if Thread.isMainThread {
             work()
